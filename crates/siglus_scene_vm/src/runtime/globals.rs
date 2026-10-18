@@ -6196,6 +6196,9 @@ pub struct MwndState {
     pub name_glyphs: Vec<MwndGlyphState>,
     pub msg_text: String,
     pub msg_waku_no: Option<i64>,
+    /// Script override for MWND.NAME_WAKU_NO (`set_waku(msg, name)`). None
+    /// means the Gameexe MWND template value is used.
+    pub name_waku_no: Option<i64>,
     pub waku_file: String,
     pub filter_file: String,
     pub filter_margin: Option<(i64, i64, i64, i64)>,

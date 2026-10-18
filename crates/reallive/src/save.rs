@@ -134,6 +134,8 @@ pub fn serialize_slot(machine: &Machine) -> Vec<u8> {
         w.str(&machine.sys.default_grp);
         w.str(&machine.sys.default_bgr);
         w.bool(machine.sys.syscom.skip_mode);
+        w.bool(machine.sys.syscom.menu_enabled);
+        w.i32s(&machine.sys.syscom.states);
     });
     machine.save_subsystems(&mut w);
     let extra = SlotExtra {
@@ -311,8 +313,7 @@ pub fn read_header(bytes: &[u8]) -> Result<SaveHeader> {
 }
 
 pub fn slot_header(machine: &Machine, slot: i32) -> Option<SaveHeader> {
-    let bytes = game_fs::read(slot_path(machine, slot)).ok()?;
-    read_header(&bytes).ok()
+    any_slot_header(machine, slot)
 }
 
 /// The local memory stored in a slot (`GetSaveFlag`).
@@ -327,9 +328,10 @@ pub fn slot_memory(machine: &Machine, slot: i32) -> Option<LocalMemory> {
 
 pub fn save_slot(machine: &mut Machine, slot: i32) -> Result<()> {
     // Without `MAKE_THUMBNAIL`, the picture is the screen as it is now.
+    // Use false to exclude text windows, so we capture the game scene, not the save menu overlay.
     let made = machine.sys.gfx.thumbnail.is_some();
     if !made {
-        let frame = crate::screen::compose_layers(&mut machine.sys, true);
+        let frame = crate::screen::compose_layers(&mut machine.sys, false);
         machine.sys.gfx.thumbnail = Some(std::rc::Rc::new(frame));
     }
     let result = save_slot_inner(machine, slot);
@@ -382,6 +384,14 @@ pub fn restore(machine: &mut Machine, bytes: &[u8]) -> Result<()> {
                 machine.sys.default_grp = r.str()?;
                 machine.sys.default_bgr = r.str()?;
                 machine.sys.syscom.skip_mode = r.bool()?;
+                if !r.is_empty() {
+                    machine.sys.syscom.menu_enabled = r.bool().unwrap_or(machine.sys.syscom.menu_enabled);
+                }
+                if !r.is_empty() {
+                    if let Ok(states) = r.i32s() {
+                        crate::serial::fill(&mut machine.sys.syscom.states, &states);
+                    }
+                }
             }
             _ => {}
         }
@@ -392,6 +402,13 @@ pub fn restore(machine: &mut Machine, bytes: &[u8]) -> Result<()> {
     machine.stack = stack;
     machine.halted = false;
     machine.load_subsystems(&sections)?;
+    // A savepoint is taken before the scene enables its system commands, so a
+    // loaded game would otherwise keep the title screen's hidden save/load
+    // (and related) entries. Restore the in-game system menu defaults.
+    machine.sys.syscom.menu_enabled = true;
+    for index in [0, 1, 14, 25, 26, 27, 28, 29, 31] {
+        machine.sys.syscom.set_state(index, 1);
+    }
     machine.mark_savepoint();
     machine.just_loaded = true;
     Ok(())

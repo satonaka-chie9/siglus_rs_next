@@ -7195,11 +7195,87 @@ fn embedded_object_list_for_selector<'a>(
     None
 }
 
+/// `excall[n].FRONT.object[i]` addresses the EXCALL-local stage container with
+/// C_elm_excall's own child selectors, which `parse_target` cannot read.  The
+/// LHS dispatch already forwards them; resolve them the same way so copy
+/// sources such as `$$copy_scene_object_to_back` find their object.
+fn clone_object_from_excall_element(
+    ctx: &CommandContext,
+    st: &StageFormState,
+    element: &[i32],
+) -> Option<ObjectState> {
+    let elm_array = crate::runtime::forms::codes::ELM_ARRAY;
+    let stage_object = if ctx.ids.stage_elm_object != 0 {
+        ctx.ids.stage_elm_object
+    } else {
+        crate::runtime::forms::codes::STAGE_ELM_OBJECT
+    };
+    if element.len() != 7
+        || element[0] != crate::runtime::forms::codes::FORM_GLOBAL_EXCALL as i32
+        || element[1] != elm_array
+        || element[4] != stage_object
+        || element[5] != elm_array
+    {
+        return None;
+    }
+    let stage = super::excall::excall_stage_index(element[3])? as i64;
+    st.object_lists
+        .get(&stage)
+        .and_then(|list| list.get(element[6].max(0) as usize))
+        .cloned()
+}
+
+#[cfg(test)]
+mod excall_copy_source_tests {
+    use super::*;
+
+    fn stage_with_named_objects() -> StageFormState {
+        let mut st = StageFormState::default();
+        for (stage, prefix) in [(0i64, "back"), (1i64, "front"), (2i64, "next")] {
+            let mut list: Vec<ObjectState> = (0..16)
+                .map(|i| ObjectState {
+                    used: true,
+                    file_name: Some(format!("{prefix}_{i}")),
+                    ..Default::default()
+                })
+                .collect();
+            st.object_lists.insert(stage, list);
+        }
+        st
+    }
+
+    #[test]
+    fn excall_child_selectors_address_the_matching_stage_list() {
+        let ctx = CommandContext::new(std::path::PathBuf::from("."));
+        let st = stage_with_named_objects();
+        for (child, expected) in [(1, "front_11"), (2, "back_11"), (3, "next_11")] {
+            let copied =
+                clone_object_from_excall_element(&ctx, &st, &[65, -1, 1, child, 2, -1, 11]);
+            assert_eq!(copied.and_then(|o| o.file_name).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn excall_copy_source_rejects_chains_it_does_not_own() {
+        let ctx = CommandContext::new(std::path::PathBuf::from("."));
+        let st = stage_with_named_objects();
+        // A foreign owner and a longer property chain are both left to the
+        // regular stage resolver.
+        assert!(clone_object_from_excall_element(&ctx, &st, &[49, -1, 1, 1, 2, -1, 11]).is_none());
+        assert!(
+            clone_object_from_excall_element(&ctx, &st, &[65, -1, 1, 1, 2, -1, 11, 1]).is_none()
+        );
+    }
+}
+
 fn clone_object_from_element(
     ctx: &CommandContext,
     st: &StageFormState,
     element: &[i32],
 ) -> Option<ObjectState> {
+    if let Some(source) = clone_object_from_excall_element(ctx, st, element) {
+        return Some(source);
+    }
     let stage_object = if ctx.ids.stage_elm_object != 0 {
         ctx.ids.stage_elm_object
     } else {
@@ -8272,9 +8348,9 @@ fn dispatch_object_state_op(
                         && let Some(list) = obj.int_list_by_op_mut(&ctx.ids, op)
                     {
                         for index in start..=end {
-                            int_list::bit_set(
+                            int_list::bit_set_extendable(
                                 op as u32,
-                                list.as_mut_slice(),
+                                list,
                                 int_list_width,
                                 index,
                                 value,
@@ -8291,9 +8367,9 @@ fn dispatch_object_state_op(
                             let Some(index) = start.checked_add(offset as i64) else {
                                 break;
                             };
-                            int_list::bit_set(
+                            int_list::bit_set_extendable(
                                 op as u32,
-                                list.as_mut_slice(),
+                                list,
                                 int_list_width,
                                 index,
                                 value.as_i64().unwrap_or(0),
@@ -8448,11 +8524,11 @@ fn dispatch_object_state_op(
             if is_obj_int_list {
                 let ent = obj.int_list_by_op_mut(&ctx.ids, op).unwrap();
                 if let Some(Value::Int(v)) = rhs {
-                    int_list::bit_set(op as u32, ent.as_mut_slice(), int_list_width, rep_idx, *v);
+                    int_list::bit_set_extendable(op as u32, ent, int_list_width, rep_idx, *v);
                     ctx.stack.push(Value::Int(0));
                 } else {
                     let value =
-                        int_list::bit_get(op as u32, ent.as_slice(), int_list_width, rep_idx);
+                        int_list::bit_get_extendable(op as u32, ent, int_list_width, rep_idx);
                     ctx.stack.push(Value::Int(value));
                 }
                 return true;
@@ -14317,6 +14393,11 @@ fn start_mwnd_msg_block_if_needed(ctx: &mut CommandContext, stage_idx: i64, m: &
     if m.clear_ready || (m.overflow_check_size > 0 && !mwnd_add_msg_check(m, false)) {
         clear_mwnd_message_block_now(ctx, stage_idx, m);
         ctx.globals.syscom.current_save_full_message.clear();
+        // Voice key-wait reserves a deferred CLEAR while keeping replay info
+        // alive during playback; drop it here like the R-wait path does.
+        ctx.globals.script.cur_koe_no = -1;
+        ctx.globals.script.cur_chr_no = -1;
+        ctx.globals.syscom.replay_koe = None;
     }
     clear_mwnd_for_novel_one_msg(m);
     // The original advances message-back once for every newly started block,
@@ -14399,6 +14480,83 @@ fn mark_mwnd_clear_ready(ctx: &mut CommandContext, m: &mut MwndState) {
     // tnm_msg_proc_clear_ready commits every PRINT/KOE/selection flag that
     // belongs to this message block before the next block can begin.
     mwnd_commit_read_flags(ctx, m);
+}
+
+/// Lightweight deferred CLEAR for voice key-waits (KoePlayWaitKey and key-skippable
+/// EXKOE). The voice is still playing when this runs, so replay info
+/// (cur_koe_no / replay_koe / m.koe) is kept until the next block materializes
+/// the CLEAR. Novel mode accumulates text by design, so it is excluded.
+fn mark_mwnd_clear_ready_for_voice_wait(ctx: &mut CommandContext, m: &mut MwndState) {
+    if m.novel_mode == 1 {
+        return;
+    }
+    ctx.clear_script_trigger_skip();
+    m.clear_ready = true;
+    m.msg_block_started = false;
+    m.multi_msg = false;
+    ctx.globals.script.multi_msg_mode = false;
+    ctx.globals.script.auto_mode_moji_cnt = 0;
+    if ctx.globals.script.async_msg_mode_once {
+        ctx.globals.script.async_msg_mode = false;
+        ctx.globals.script.async_msg_mode_once = false;
+    }
+    m.text_dirty = false;
+    mwnd_commit_read_flags(ctx, m);
+}
+
+/// Materialize a pending deferred CLEAR before GLOBAL.PRINT appends text.
+/// MWND.PRINT goes through start_mwnd_msg_block_if_needed, but GLOBAL.PRINT
+/// bypasses MWND, so without this the new text is appended to the old block
+/// and the two overlap.
+pub(crate) fn materialize_current_mwnd_clear_for_global_print(ctx: &mut CommandContext) {
+    let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
+    with_stage_state(ctx, form_id, |ctx, st| {
+        ensure_mwnd(ctx, st, stage_idx, mwnd_idx);
+        let Some(list) = st.mwnd_lists.get_mut(&stage_idx) else {
+            return false;
+        };
+        let Some(m) = list.get_mut(mwnd_idx) else {
+            return false;
+        };
+        if m.clear_ready {
+            clear_mwnd_message_block_now(ctx, stage_idx, m);
+            ctx.globals.syscom.current_save_full_message.clear();
+            ctx.globals.script.cur_koe_no = -1;
+            ctx.globals.script.cur_chr_no = -1;
+            ctx.globals.syscom.replay_koe = None;
+        }
+        // A UI-fallback wait (R/PAGE without MWND) may still hold a deferred
+        // clear; consume it here because voice waits never pass through
+        // advance_message_wait.
+        if ctx.ui.mwnd.msg.clear_on_wait_end != crate::runtime::ui::MessageWaitClearAction::None {
+            ctx.ui.clear_message();
+            ctx.ui.clear_name();
+            let _ = ctx.ui.end_wait_message();
+        }
+        true
+    });
+}
+
+/// Reserve a lightweight deferred CLEAR on the current MWND for GLOBAL voice
+/// key-waits. Falls back to the UI-side deferred clear when no MWND exists.
+pub(crate) fn mark_current_mwnd_clear_ready_for_voice_wait(ctx: &mut CommandContext) {
+    let (form_id, stage_idx, mwnd_idx) = current_mwnd_target(ctx);
+    let mut marked = false;
+    with_stage_state(ctx, form_id, |ctx, st| {
+        ensure_mwnd(ctx, st, stage_idx, mwnd_idx);
+        let Some(list) = st.mwnd_lists.get_mut(&stage_idx) else {
+            return false;
+        };
+        let Some(m) = list.get_mut(mwnd_idx) else {
+            return false;
+        };
+        mark_mwnd_clear_ready_for_voice_wait(ctx, m);
+        marked = true;
+        true
+    });
+    if !marked {
+        ctx.ui.request_clear_message_on_wait_end();
+    }
 }
 
 fn wait_after_mwnd_print_if_needed(ctx: &mut CommandContext, m: &mut MwndState) {
@@ -14614,6 +14772,14 @@ fn dispatch_mwnd_item_op(
     match k {
         MwndOpKind::SetWaku => {
             let requested = script_args.first().and_then(Value::as_i64);
+            // set_waku(msg_waku_no, name_waku_no): the second argument selects
+            // the WAKU template drawn behind the character name.
+            let requested_name = script_args.get(1).and_then(Value::as_i64);
+            if let Some(list) = st.mwnd_lists.get_mut(&stage_idx)
+                && let Some(m) = list.get_mut(mwnd_idx)
+            {
+                m.name_waku_no = requested_name;
+            }
             apply_mwnd_waku_from_gameexe(ctx, st, stage_idx, mwnd_idx, requested);
             push_ok(ctx, ret_form);
             return true;
@@ -15068,6 +15234,14 @@ fn dispatch_mwnd_item_op(
                         .wait_audio(crate::runtime::wait::AudioWait::KoeAny, ex_key_skip);
                 }
                 _ => {}
+            }
+            // A voice key-wait advances the message like R does. Without a
+            // deferred CLEAR the next PRINT appends to the same block and the
+            // previous line stays visible underneath the new line.
+            let koe_waits_key =
+                matches!(k, MwndOpKind::KoePlayWaitKey) || (is_ex_koe && ex_wait && ex_key_skip);
+            if koe_waits_key {
+                mark_mwnd_clear_ready_for_voice_wait(ctx, m);
             }
             if !deferred_return {
                 push_ok(ctx, ret_form);

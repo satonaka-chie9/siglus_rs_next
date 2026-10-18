@@ -2,6 +2,7 @@ use anyhow::Result;
 
 use super::prop_access;
 use crate::runtime::constants;
+use crate::runtime::forms::codes;
 use crate::runtime::globals::EditBoxListState;
 use crate::runtime::{CommandContext, Value};
 
@@ -37,10 +38,9 @@ fn editbox_cnt(ctx: &CommandContext) -> usize {
 }
 
 fn is_array_code(elm_array: i32, code: i32) -> bool {
-    if elm_array < 0 {
-        return code != 0;
-    }
     code == elm_array
+        || code == codes::ELM_ARRAY
+        || code == constants::elm_value::EDITBOXLIST_ARRAY
 }
 
 fn is_editbox_like_chain(ctx: &CommandContext, form_id: u32, chain: &[i32]) -> bool {
@@ -48,7 +48,7 @@ fn is_editbox_like_chain(ctx: &CommandContext, form_id: u32, chain: &[i32]) -> b
         return false;
     }
     if chain.len() == 2 {
-        return !is_array_code(ctx.ids.elm_array, chain[1]);
+        return true;
     }
     chain.len() >= 3 && is_array_code(ctx.ids.elm_array, chain[1])
 }
@@ -197,7 +197,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             .or_insert_with(|| EditBoxListState::new(cnt));
         list.ensure_size(cnt);
 
-        if chain.len() == 2 && !is_array_code(elm_array, chain[1]) {
+        if chain.len() == 2 {
             let op = chain[1];
             if op == constants::elm_value::EDITBOXLIST_CLEAR_INPUT && ret_form == 0 {
                 for eb in list.boxes.iter_mut() {

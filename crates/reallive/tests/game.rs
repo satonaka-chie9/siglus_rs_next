@@ -2,8 +2,10 @@
 //! directory; Little Busters! was used). Skipped when unset.
 
 use reallive::engine::{Engine, EngineOptions};
+use reallive::graphics::DrawMode;
 use reallive::input::{Button, InputEvent};
 use reallive::surface::Surface;
+use reallive::ui::{Overlay, Row};
 
 fn game() -> Option<std::path::PathBuf> {
     std::env::var_os("REALLIVE_TEST_GAME").map(Into::into)
@@ -41,6 +43,52 @@ fn difference(a: &Surface, b: &Surface) -> f64 {
         .filter(|(p, q)| p[..3].iter().zip(&q[..3]).any(|(x, y)| x.abs_diff(*y) > 8))
         .count();
     differing as f64 / (a.rgba.len() / 4) as f64
+}
+
+#[test]
+fn overlay_dialogs_draw_over_a_manual_frame() {
+    let Some(root) = game() else {
+        return;
+    };
+    let mut options = EngineOptions::headless(root);
+    options.fonts = true;
+    let mut engine = Engine::open(options).unwrap();
+    for _ in 0..600 {
+        engine.tick(16);
+    }
+    // The title scenes draw once and then wait for the cursor in manual mode,
+    // so a dialog the engine opens (the load menu) must be composed anyway.
+    engine.machine.sys.gfx.draw_mode = DrawMode::Manual;
+    let base = engine.render();
+    engine.machine.sys.ui.overlay = Some(Overlay {
+        title: "ロード".into(),
+        rows: vec![
+            Row {
+                text: "001  ----".into(),
+                enabled: false,
+            },
+            Row {
+                text: "002  2026/10/17 12:00  title".into(),
+                enabled: true,
+            },
+        ],
+        selected: 1,
+        ..Overlay::default()
+    });
+    let drawn = engine.render();
+    assert!(
+        difference(&base, &drawn) > 0.01,
+        "{:.1}% of the screen differs with a dialog up",
+        difference(&base, &drawn) * 100.0
+    );
+    // ...and the frame goes back to the scene when the dialog closes.
+    engine.machine.sys.ui.overlay = None;
+    let cleared = engine.render();
+    assert!(
+        difference(&base, &cleared) < 0.002,
+        "{:.1}% of the screen differs after the dialog closed",
+        difference(&base, &cleared) * 100.0
+    );
 }
 
 #[test]

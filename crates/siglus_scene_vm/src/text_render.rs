@@ -231,11 +231,6 @@ impl FontCache {
                     return true;
                 }
             }
-            if font_name_matches_embedded_default(requested_name.trim_start_matches('@'))
-                && self.try_load_embedded_default_font()
-            {
-                return true;
-            }
             for path in platform_font_candidates_for_name(requested_name) {
                 if self.try_load_font_file_named(&path, &normalized) {
                     return true;
@@ -247,6 +242,15 @@ impl FontCache {
         // configured face.  The original opens its font selection warning UI;
         // this cross-platform port logs and falls back rather than silently
         // continuing with the previously selected font.
+        for path in platform_font_candidates() {
+            if self.try_load_font_file(&path) {
+                if !normalized.is_empty() {
+                    log_missing_configured_font_once(requested_name, self.loaded_from());
+                }
+                return true;
+            }
+        }
+
         for dir in dirs {
             if self.load_from_font_dir(&dir) {
                 if !normalized.is_empty() {
@@ -261,12 +265,6 @@ impl FontCache {
                 log_missing_configured_font_once(requested_name, None);
             }
             return true;
-        }
-
-        for path in platform_font_candidates() {
-            if self.try_load_font_file(&path) {
-                return true;
-            }
         }
 
         false
@@ -2344,7 +2342,15 @@ fn font_path_priority(path: &Path) -> (u8, u8, String) {
 }
 
 fn project_font_dirs(project_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![project_dir.join("font"), project_dir.join("fonts")];
+    let mut dirs = vec![
+        project_dir.join("font"),
+        project_dir.join("fonts"),
+        // Siglus keeps the #FONT_FILE faces in `dat` (for example Summer
+        // Pockets' dat/font01.ttf "モトヤLマルベリ3等幅"). Without this the
+        // configured game font silently fell back to a heavier platform font
+        // and the text rendered much thicker than the original engine.
+        project_dir.join("dat"),
+    ];
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {

@@ -714,6 +714,7 @@ impl NativeLocalLayout {
 pub struct OriginalStreamReader<'a> {
     rd: Reader<'a>,
     pub(crate) layout: NativeLocalLayout,
+    pub(crate) local_pod_padding: usize,
 }
 
 impl<'a> OriginalStreamReader<'a> {
@@ -721,6 +722,7 @@ impl<'a> OriginalStreamReader<'a> {
         Self {
             rd: Reader::new(data),
             layout: NativeLocalLayout::Current,
+            local_pod_padding: 0,
         }
     }
 
@@ -796,22 +798,36 @@ impl<'a> OriginalStreamReader<'a> {
         if self.layout.uses_early_records() {
             return Ok(());
         }
-        for legacy in [false, true] {
-            if self
-                .check_local_layout(legacy, if legacy { 344 } else { 356 })
-                .is_ok()
-            {
-                self.layout = if legacy {
-                    NativeLocalLayout::Legacy
-                } else {
-                    NativeLocalLayout::Current
-                };
+        let current = self.check_local_layout(false, 356);
+        if current.is_ok() {
+            self.layout = NativeLocalLayout::Current;
+            return Ok(());
+        }
+        let legacy = self.check_local_layout(true, 344);
+        if legacy.is_ok() {
+            self.layout = NativeLocalLayout::Legacy;
+            return Ok(());
+        }
+        let current_padded = self.check_local_layout(false, 360).is_ok();
+        let legacy_padded = self.check_local_layout(true, 364).is_ok();
+        match (current_padded, legacy_padded) {
+            (true, true) | (false, true) => {
+                self.layout = NativeLocalLayout::Legacy;
+                self.local_pod_padding = 20;
                 return Ok(());
             }
+            (true, false) => {
+                self.layout = NativeLocalLayout::Current;
+                self.local_pod_padding = 4;
+                return Ok(());
+            }
+            (false, false) => {}
         }
         bail!(
-            "unsupported or corrupt local save layout at byte {}",
-            self.rd.pos
+            "unsupported or corrupt local save layout at byte {} (current: {}; legacy: {})",
+            self.rd.pos,
+            current.unwrap_err(),
+            legacy.unwrap_err()
         )
     }
 
@@ -881,13 +897,18 @@ impl<'a> OriginalStreamReader<'a> {
     pub fn string(&mut self) -> Result<String> {
         let pos = self.rd.pos;
         self.rd
-            .str_len()
+            .str_len_nullable()
             .with_context(|| format!("string at byte {pos}"))
+            .map(|value| value.unwrap_or_default())
     }
 
-    fn finish_fixed_array(&mut self, jump: i32) -> Result<()> {
+    fn finish_fixed_array(&mut self, jump: i32, count: usize) -> Result<()> {
         if jump < 0 {
             bail!("negative fixed-array jump {}", jump);
+        }
+        if jump == 0 {
+            anyhow::ensure!(count == 0, "zero fixed-array jump with {count} records");
+            return Ok(());
         }
         let jump = jump as usize;
         if jump > self.rd.data.len() {
@@ -915,7 +936,7 @@ impl<'a> OriginalStreamReader<'a> {
         for _ in 0..cnt {
             out.push(self.rd.i32()? as i64);
         }
-        self.finish_fixed_array(jump)?;
+        self.finish_fixed_array(jump, cnt)?;
         Ok(out)
     }
 
@@ -926,7 +947,7 @@ impl<'a> OriginalStreamReader<'a> {
         for _ in 0..cnt {
             out.push(self.rd.str_len()?);
         }
-        self.finish_fixed_array(jump)?;
+        self.finish_fixed_array(jump, cnt)?;
         Ok(out)
     }
 
@@ -949,7 +970,7 @@ impl<'a> OriginalStreamReader<'a> {
         for _ in 0..cnt {
             out.push(read_one(self)?);
         }
-        self.finish_fixed_array(jump)?;
+        self.finish_fixed_array(jump, cnt)?;
         Ok(out)
     }
 
@@ -974,7 +995,14 @@ impl<'a> OriginalStreamReader<'a> {
         for _ in 0..cnt {
             skip_one(self)?;
         }
-        self.finish_fixed_array(jump)
+        self.finish_fixed_array(jump, cnt)
+    }
+
+    pub(crate) fn skip_fixed_array(&mut self) -> Result<usize> {
+        let jump = self.rd.i32()?;
+        let count = self.count(1)?;
+        self.finish_fixed_array(jump, count)?;
+        Ok(count)
     }
 }
 
@@ -1592,6 +1620,23 @@ impl<'a> Reader<'a> {
         }
         Ok(String::from_utf16_lossy(&u16s))
     }
+
+    fn str_len_nullable(&mut self) -> Result<Option<String>> {
+        let offset = self.pos;
+        let len = self.i32()?;
+        if len == -1 {
+            return Ok(None);
+        }
+        if len < 0 {
+            bail!("negative string length {} at byte offset {}", len, offset);
+        }
+        let bytes = self.take(len as usize * 2)?;
+        let u16s = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        Ok(Some(String::from_utf16_lossy(&u16s)))
+    }
 }
 
 fn tpc_xor(data: &mut [u8]) {
@@ -1622,6 +1667,16 @@ const TPC_ANGOU_TABLE: [u8; 256] = [
 #[cfg(test)]
 mod local_layout_tests {
     use super::*;
+
+    #[test]
+    fn fixed_arrays_accept_the_native_zero_jump_for_empty_lists() {
+        let mut empty = OriginalStreamReader::new(&[0; 8]);
+        assert!(empty.fixed_items(|rd| rd.i32()).unwrap().is_empty());
+        assert!(empty.remaining().is_empty());
+
+        let mut nonempty = OriginalStreamReader::new(&[0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0]);
+        assert!(nonempty.fixed_items(|rd| rd.i32()).is_err());
+    }
 
     fn local_prefix(legacy: bool, voice: i32, font: &str) -> (Vec<u8>, usize) {
         let mut w = OriginalStreamWriter::new();
@@ -1838,6 +1893,31 @@ mod local_layout_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn local_layout_detects_four_byte_current_pod_padding() {
+        let mut w = OriginalStreamWriter::new();
+        w.push_str("Test Font");
+        w.push_i32(240);
+        w.push_padding(356);
+        w.push_i32(0);
+        w.push_i32(0);
+        w.push_i32(0);
+        w.push_padding(12 + 76);
+        w.push_str("fog");
+        w.push_padding(44 + 8);
+        for _ in 0..7 {
+            w.push_fixed_i32_list(&[], 0);
+        }
+        let bytes = w.into_inner();
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.detect_local_layout().unwrap();
+        assert_eq!(rd.layout, NativeLocalLayout::Current);
+        assert_eq!(rd.local_pod_padding, 4);
+        assert_eq!(rd.string().unwrap(), "Test Font");
+        rd.skip(356 + rd.local_pod_padding).unwrap();
+        assert_eq!(rd.i32().unwrap(), 0);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use web_time::Instant;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use egui_wgpu::{Renderer as EguiRenderer, ScreenDescriptor};
@@ -91,9 +91,84 @@ struct Args {
     #[arg(long, default_value_t = false)]
     exit_after_capture: bool,
 
+    /// Drive the running game from a script instead of a human.  Comma or space
+    /// separated actions, each `millis:action`:
+    ///   `millis:x:y`        left click at game coordinates (release 80ms later)
+    ///   `millis:move:x:y`   move the pointer without clicking
+    ///   `millis:right:x:y`  right click at game coordinates
+    ///   `millis:wheel:dy`   mouse wheel step
+    ///   `millis:cap:FILE`   write the current rendered frame to FILE (png)
+    ///   `millis:quit`       exit the engine
+    #[arg(long)]
+    script_input: Option<String>,
+
     /// Pause at startup.
     #[arg(long, default_value_t = false)]
     paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScriptStep {
+    Move { x: i32, y: i32 },
+    Click { x: i32, y: i32, right: bool },
+    Wheel { dy: i32 },
+    Capture { path: PathBuf },
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+struct ScheduledScriptStep {
+    at: Duration,
+    step: ScriptStep,
+}
+
+fn parse_script_input(raw: &str) -> Vec<ScheduledScriptStep> {
+    fn parse_step(parts: &[&str]) -> Option<ScriptStep> {
+        let point = |i: usize| -> Option<(i32, i32)> {
+            Some((parts.get(i)?.parse().ok()?, parts.get(i + 1)?.parse().ok()?))
+        };
+        Some(match parts.get(1).copied() {
+            Some("quit") => ScriptStep::Quit,
+            Some("cap") => ScriptStep::Capture {
+                path: PathBuf::from(parts.get(2..)?.join(":")),
+            },
+            Some("wheel") => ScriptStep::Wheel {
+                dy: parts.get(2)?.parse().ok()?,
+            },
+            Some("move") => {
+                let (x, y) = point(2)?;
+                ScriptStep::Move { x, y }
+            }
+            Some("right") => {
+                let (x, y) = point(2)?;
+                ScriptStep::Click { x, y, right: true }
+            }
+            _ => {
+                let (x, y) = point(1)?;
+                ScriptStep::Click { x, y, right: false }
+            }
+        })
+    }
+
+    let mut out = Vec::new();
+    for item in raw.split([',', ' ']).filter(|s| !s.trim().is_empty()) {
+        let parts: Vec<&str> = item.split(':').map(str::trim).collect();
+        let parse_failed = |item: &str| eprintln!("[SCRIPT] ignoring malformed action {item:?}");
+        let Some(at_ms) = parts.first().and_then(|v| v.parse::<u64>().ok()) else {
+            parse_failed(item);
+            continue;
+        };
+        let Some(step) = parse_step(&parts) else {
+            parse_failed(item);
+            continue;
+        };
+        out.push(ScheduledScriptStep {
+            at: Duration::from_millis(at_ms),
+            step,
+        });
+    }
+    out.sort_by_key(|s| s.at);
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +513,12 @@ struct App {
     syscom_suspended_waits: Vec<(usize, siglus_scene_vm::runtime::wait::VmWait, String)>,
     captured: bool,
     pending_exit: bool,
+    script_steps: Vec<ScheduledScriptStep>,
+    script_next: usize,
+    script_armed: bool,
+    script_started: Instant,
+    script_release_at: Option<(Instant, VmMouseButton)>,
+    script_done: bool,
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     desktop_messagebox_bridge: DesktopMessageBoxBridge,
@@ -623,6 +704,11 @@ impl App {
         let mut flow = ProcFlow::default();
         flow.push(ProcType::Script, 0);
         flow.push(ProcType::StartWarning, 0);
+        let script_steps = args
+            .script_input
+            .as_deref()
+            .map(parse_script_input)
+            .unwrap_or_default();
         Self {
             paused: args.paused,
             step_once: false,
@@ -652,6 +738,12 @@ impl App {
             syscom_suspended_waits: Vec::new(),
             captured: false,
             pending_exit: false,
+            script_steps,
+            script_next: 0,
+            script_armed: false,
+            script_started: Instant::now(),
+            script_release_at: None,
+            script_done: false,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             desktop_messagebox_bridge: DesktopMessageBoxBridge::new(),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -3118,6 +3210,7 @@ impl App {
             }
             return Ok(());
         }
+        self.run_script_steps();
         if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             let scene = self
                 .vm
@@ -3616,9 +3709,100 @@ impl App {
         self.apply_syscom_window_config();
     }
 
+    /// Drive scripted mouse actions once the VM exists.  Used by
+    /// `--script-input` so a save/load session can be replayed without a human.
+    fn run_script_steps(&mut self) {
+        if self.script_steps.is_empty() || self.script_done || self.vm.is_none() {
+            return;
+        }
+        if !self.script_armed {
+            self.script_armed = true;
+            self.script_started = Instant::now();
+        }
+        let now = Instant::now();
+        if let Some((release_at, button)) = self.script_release_at
+            && now >= release_at
+        {
+            self.script_release_at = None;
+            if let Some(vm) = self.vm.as_mut() {
+                vm.ctx.on_mouse_up(button);
+            }
+            self.wake_for_input();
+            eprintln!("[SCRIPT] release {button:?}");
+        }
+        while self.script_next < self.script_steps.len()
+            && now - self.script_started >= self.script_steps[self.script_next].at
+        {
+            let step = self.script_steps[self.script_next].step.clone();
+            self.script_next += 1;
+            self.apply_script_step(step);
+        }
+        if self.script_next >= self.script_steps.len() && self.script_release_at.is_none() {
+            self.script_done = true;
+        }
+    }
+
+    fn apply_script_step(&mut self, step: ScriptStep) {
+        match step {
+            ScriptStep::Move { x, y } => {
+                eprintln!("[SCRIPT] move ({x}, {y})");
+                if let Some(vm) = self.vm.as_mut() {
+                    vm.ctx.on_mouse_move(x, y);
+                }
+                self.wake_for_input();
+            }
+            ScriptStep::Click { x, y, right } => {
+                let button = if right {
+                    VmMouseButton::Right
+                } else {
+                    VmMouseButton::Left
+                };
+                eprintln!("[SCRIPT] click {button:?} ({x}, {y})");
+                if let Some(vm) = self.vm.as_mut() {
+                    vm.ctx.on_mouse_move(x, y);
+                    vm.ctx.on_mouse_down(button);
+                }
+                self.wake_for_input();
+                self.script_release_at = Some((Instant::now() + Duration::from_millis(80), button));
+            }
+            ScriptStep::Wheel { dy } => {
+                eprintln!("[SCRIPT] wheel {dy}");
+                if let Some(vm) = self.vm.as_mut() {
+                    vm.ctx.on_mouse_wheel(dy);
+                }
+                self.wake_for_input();
+            }
+            ScriptStep::Capture { path } => {
+                let captured = match self.vm.as_mut() {
+                    Some(vm) => vm.ctx.capture_frame_rgba().ok(),
+                    None => None,
+                };
+                match captured {
+                    Some(img) => {
+                        let out = PathBuf::from(&path);
+                        match Self::write_rgba_png(&out, &img.rgba, img.width, img.height) {
+                            Ok(()) => eprintln!("[SCRIPT] capture -> {}", out.display()),
+                            Err(err) => {
+                                eprintln!("[SCRIPT] capture failed {}: {err:#}", out.display())
+                            }
+                        }
+                    }
+                    None => eprintln!("[SCRIPT] capture skipped, no frame ({path:?})"),
+                }
+            }
+            ScriptStep::Quit => {
+                eprintln!("[SCRIPT] quit");
+                self.pending_exit = true;
+            }
+        }
+    }
+
     fn needs_continuous_frame(&self) -> bool {
         if self.pending_exit {
             return false;
+        }
+        if !self.script_done && !self.script_steps.is_empty() {
+            return true;
         }
         if self
             .flow

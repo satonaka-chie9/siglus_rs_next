@@ -1,0 +1,16 @@
+# Android NDK: executables that statically link oboe's C++ (via kira/cpal,
+# e.g. avg32_probe and the other CLI tools) fail to link as PIE binaries with
+# `undefined symbol: operator new`, `__cxa_throw`, ... because oboe-sys only
+# emits `cargo:rustc-link-lib=c++_static`. Shared libraries tolerate the
+# missing symbols, but executables need the ABI runtime explicitly.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-lc++abi"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-lc++abi"]
+
+[target.i686-linux-android]
+rustflags = ["-C", "link-arg=-lc++abi"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-lc++abi"]

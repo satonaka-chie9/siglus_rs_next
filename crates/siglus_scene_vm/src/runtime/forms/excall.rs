@@ -241,7 +241,7 @@ fn translated_call_element(form_id: u32, chain_tail: &[i32]) -> Vec<i32> {
 /// C_elm_excall::m_stage_list.  The EXCALL element ids are *not* stage
 /// indices: def_element_Siglus.h / cmd_call.cpp define FRONT=1, BACK=2,
 /// NEXT=3, while TNM_STAGE_BACK/FRONT/NEXT are 0/1/2.
-fn excall_stage_index(op: i32) -> Option<i32> {
+pub(crate) fn excall_stage_index(op: i32) -> Option<i32> {
     match op {
         excall_op::FRONT => Some(1),
         excall_op::BACK => Some(0),

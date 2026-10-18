@@ -87,3 +87,7 @@ workspace = true
 [[example]]
 name = "vm_replay"
 required-features = ["virtual-clock"]
+
+[[example]]
+name = "saveload_probe"
+required-features = ["virtual-clock"]

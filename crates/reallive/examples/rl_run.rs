@@ -58,6 +58,8 @@ fn main() -> Result<()> {
         .collect();
     // `--monkey SEED`: click at random places (for exercising game UIs).
     let mut monkey: Option<u64> = value("--monkey").and_then(|v| v.parse().ok());
+    // `--manual`: don't answer waits automatically (menus stay up for `--click`s).
+    let manual = args.iter().any(|a| a == "--manual");
     let mut engine = Engine::open(options)?;
     // `--skip`: everything counts as read and skip mode is on.
     let skip = args.iter().any(|a| a == "--skip");
@@ -116,7 +118,7 @@ fn main() -> Result<()> {
         } else if engine.machine.current_long_op().is_none() && frame > 7000 && frame % 90 == 2 {
             engine.input(InputEvent::Release(Button::Left));
         }
-        if engine.waiting_for_input() {
+        if engine.waiting_for_input() && !manual {
             waited += 1;
             // Give the screen a moment, then answer.
             if waited > 3 {

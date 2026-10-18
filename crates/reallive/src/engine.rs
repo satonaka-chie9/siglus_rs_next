@@ -86,6 +86,8 @@ pub struct Engine {
     pub machine: Machine,
     /// The last frame shown (manual drawing mode repeats it).
     shown: Option<Surface>,
+    /// Whether `shown` had an engine-drawn overlay (slot menu, backlog) on it.
+    shown_overlay: bool,
     /// Game files the script asked to open (`shell`, e.g. its manual);
     /// the host decides what to do with them.
     pub files_to_open: Vec<PathBuf>,
@@ -140,6 +142,7 @@ impl Engine {
         Ok(Self {
             machine,
             shown: None,
+            shown_overlay: false,
             files_to_open: Vec::new(),
         })
     }
@@ -216,13 +219,24 @@ impl Engine {
     }
 
     pub fn render(&mut self) -> Surface {
+        // The engine's own dialogs (slot menu, system menu, backlog) are drawn
+        // on top of the frame. While one is up the script is paused, so in
+        // manual drawing mode nothing asks for the refresh that would draw it:
+        // compose whenever an overlay is pending, and once more when it goes.
+        let overlay =
+            self.machine.sys.ui.overlay.is_some() || self.machine.sys.text.backlog_view.is_some();
+        let stale_overlay = std::mem::replace(&mut self.shown_overlay, overlay);
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;
         let refresh = std::mem::take(&mut gfx.refresh_requested);
-        if manual && !refresh && gfx.transition_frame.is_none() {
-            if let Some(frame) = &self.shown {
-                return frame.clone();
-            }
+        if manual
+            && !refresh
+            && !overlay
+            && !stale_overlay
+            && gfx.transition_frame.is_none()
+            && let Some(frame) = &self.shown
+        {
+            return frame.clone();
         }
         let frame = crate::screen::compose(&mut self.machine.sys);
         self.shown = Some(frame.clone());

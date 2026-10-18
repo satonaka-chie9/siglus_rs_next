@@ -648,6 +648,38 @@ fn apply_toggle_set(
     true
 }
 
+pub(crate) fn initialize_syscom_flags(ctx: &mut CommandContext) {
+    let enabled = ToggleFeatureState {
+        onoff: false,
+        enable: true,
+        exist: true,
+    };
+    ctx.globals.syscom.read_skip = enabled;
+    ctx.globals.syscom.auto_skip = enabled;
+    ctx.globals.syscom.auto_mode = enabled;
+    ctx.globals.syscom.hide_mwnd = enabled;
+    ctx.globals.syscom.local_extra_switch = enabled;
+    ctx.globals.syscom.local_extra_mode = ValueFeatureState {
+        value: 0,
+        enable: true,
+        exist: true,
+    };
+    ctx.globals.syscom.local_extra_switches = [enabled; 4];
+    ctx.globals.syscom.local_extra_modes = [ValueFeatureState {
+        value: 0,
+        enable: true,
+        exist: true,
+    }; 4];
+    ctx.globals.syscom.msg_back = enabled;
+    ctx.globals.syscom.return_to_sel = enabled;
+    ctx.globals.syscom.return_to_menu = enabled;
+    ctx.globals.syscom.end_game = enabled;
+    ctx.globals.syscom.save_feature = enabled;
+    ctx.globals.syscom.load_feature = enabled;
+    ctx.globals.syscom.msg_back_open = false;
+    ctx.runtime_update_read_skip_menu();
+}
+
 fn truncate_to_chars(s: &mut String, max_chars: usize) {
     if s.chars().count() > max_chars {
         *s = s.chars().take(max_chars).collect();
@@ -1006,6 +1038,29 @@ pub const CAPTURE_PRIOR_SAVE: i32 = 1;
 pub(crate) const CAPTURE_PRIOR_END: i32 = 2;
 pub(crate) const CAPTURE_PRIOR_CAPTURE: i32 = 3;
 
+fn should_replace_save_thumb_capture(current_priority: i32, requested_priority: i32) -> bool {
+    requested_priority > current_priority
+        || (requested_priority == current_priority && requested_priority != CAPTURE_PRIOR_SAVE)
+}
+
+#[cfg(test)]
+mod save_thumb_capture_priority_tests {
+    use super::should_replace_save_thumb_capture;
+
+    #[test]
+    fn save_menu_capture_does_not_replace_the_original_scene_image() {
+        assert!(!should_replace_save_thumb_capture(1, 1));
+        assert!(!should_replace_save_thumb_capture(2, 1));
+        assert!(should_replace_save_thumb_capture(1, 2));
+    }
+
+    #[test]
+    fn equal_priority_non_save_capture_can_refresh_its_image() {
+        assert!(should_replace_save_thumb_capture(2, 2));
+        assert!(should_replace_save_thumb_capture(3, 3));
+    }
+}
+
 pub(crate) fn prepare_runtime_save_thumb_capture_with_priority(
     ctx: &mut CommandContext,
     priority: i32,
@@ -1014,8 +1069,10 @@ pub(crate) fn prepare_runtime_save_thumb_capture_with_priority(
     if !config.enabled {
         return;
     }
+    // Keep the pre-menu capture; a selector's later same-priority capture
+    // includes the save UI rather than the game scene being saved.
     if ctx.globals.save_thumb_capture_image.is_some()
-        && priority < ctx.globals.save_thumb_capture_prior
+        && !should_replace_save_thumb_capture(ctx.globals.save_thumb_capture_prior, priority)
     {
         return;
     }
@@ -4442,35 +4499,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             }
         }
         INIT_SYSCOM_FLAG => {
-            let enabled = ToggleFeatureState {
-                onoff: false,
-                enable: true,
-                exist: true,
-            };
-            ctx.globals.syscom.read_skip = enabled;
-            ctx.globals.syscom.auto_skip = enabled;
-            ctx.globals.syscom.auto_mode = enabled;
-            ctx.globals.syscom.hide_mwnd = enabled;
-            ctx.globals.syscom.local_extra_switch = enabled;
-            ctx.globals.syscom.local_extra_mode = ValueFeatureState {
-                value: 0,
-                enable: true,
-                exist: true,
-            };
-            ctx.globals.syscom.local_extra_switches = [enabled; 4];
-            ctx.globals.syscom.local_extra_modes = [ValueFeatureState {
-                value: 0,
-                enable: true,
-                exist: true,
-            }; 4];
-            ctx.globals.syscom.msg_back = enabled;
-            ctx.globals.syscom.return_to_sel = enabled;
-            ctx.globals.syscom.return_to_menu = enabled;
-            ctx.globals.syscom.end_game = enabled;
-            ctx.globals.syscom.save_feature = enabled;
-            ctx.globals.syscom.load_feature = enabled;
-            ctx.globals.syscom.msg_back_open = false;
-            ctx.runtime_update_read_skip_menu();
+            initialize_syscom_flags(ctx);
         }
         OPEN_MSG_BACK => {
             if open_msg_back_proc(ctx) {

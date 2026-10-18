@@ -3072,12 +3072,13 @@ impl CommandContext {
                                 continue;
                             }
                             let hit = g.hit_button_no;
+                            // A script can assign a negative button number (e.g.
+                            // the save/load BACK button uses -1). Only the presence
+                            // of a hit slot marks a real hit; never gate on the
+                            // button number itself.
                             let Some(hit_slot) = g.hit_runtime_slot else {
                                 continue;
                             };
-                            if hit < 0 {
-                                continue;
-                            }
                             if g.pushed_runtime_slot != Some(hit_slot)
                                 && let Some(objs) = object_lists.get(&stage_idx)
                                 && let Some(se_no) =
@@ -3343,8 +3344,7 @@ impl CommandContext {
                             })
                         })
                         .unwrap_or(false);
-                    let released_on_same_button = pushed >= 0
-                        && pushed_slot.is_some()
+                    let released_on_same_button = pushed_slot.is_some()
                         && (g.hit_runtime_slot == pushed_slot || release_keeps_push);
                     if released_on_same_button {
                         let was_waiting = g.wait_flag;
@@ -7508,6 +7508,18 @@ impl CommandContext {
                             None
                         })
                         .unwrap_or(m.default_name_fuchi_color);
+                    // C_elm_mwnd owns a second waku tree for the name plate.
+                    // set_waku(msg, name) overrides the Gameexe
+                    // MWND.NAME_WAKU_NO value; the template is the default.
+                    let name_waku_no = m.name_waku_no.or_else(|| {
+                        self.tables
+                            .mwnd_templates
+                            .get(mwnd_idx)
+                            .map(|t| t.name_waku_no)
+                    });
+                    let name_waku = name_waku_no
+                        .and_then(|n| (n >= 0).then_some(n as usize))
+                        .and_then(|idx| self.tables.waku_templates.get(idx));
 
                     let select_emoji = |requested_size: i64| -> Option<(&str, i64)> {
                         let mut best: Option<&crate::runtime::tables::EmojiTemplate> = None;
@@ -7539,6 +7551,14 @@ impl CommandContext {
                     let projection = crate::runtime::ui::MwndProjectionState {
                         bg_file: (!m.waku_file.is_empty()).then(|| m.waku_file.clone()),
                         filter_file: (!m.filter_file.is_empty()).then(|| m.filter_file.clone()),
+                        name_waku_file: name_waku
+                            .map(|w| w.waku_file.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        name_filter_file: name_waku
+                            .map(|w| w.filter_file.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
                         filter_margin: m.filter_margin,
                         filter_color: m.filter_color,
                         filter_config_color: m.filter_config_color,
@@ -14955,7 +14975,9 @@ fn normalize_mwnd_ui_sprite_sorter(
         return unpack_legacy_sorter_key(order);
     };
     let layer = match order {
-        1_000_000 | 1_000_030 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep),
+        1_000_000 | 1_000_002 | 1_000_003 | 1_000_030 => {
+            mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep)
+        }
         1_000_005 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.filter_layer_rep),
         1_000_008 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.face_layer_rep),
         1_000_010 | 1_000_020 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.shadow_layer_rep),

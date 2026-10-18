@@ -348,7 +348,8 @@ impl<'a> SceneVm<'a> {
         let hide_moji_cnt = rd.i32()? as i64;
         let debug_msg = rd.string()?;
         let ruby = rd.string()?;
-        let mut glyphs = rd.extend_items(Self::read_early_mwnd_glyph)?;
+        let mut glyphs =
+            Self::read_cpp_nullable_extend_items(rd, 1, Self::read_early_mwnd_glyph)?;
         let mut body_index = 0usize;
         for glyph in &mut glyphs {
             if !glyph.ruby {

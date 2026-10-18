@@ -1215,6 +1215,9 @@ fn dispatch_global_koe_command(
                     key_skip,
                     ret_form.unwrap_or(0) != 0,
                 );
+                if key_skip {
+                    stage::mark_current_mwnd_clear_ready_for_voice_wait(ctx);
+                }
             } else if ret_form.unwrap_or(0) != 0 {
                 ctx.push(Value::Int(0));
             }
@@ -1258,6 +1261,9 @@ fn dispatch_global_koe_command(
                 key_skip,
                 ret_form.unwrap_or(0) != 0,
             );
+            if key_skip {
+                stage::mark_current_mwnd_clear_ready_for_voice_wait(ctx);
+            }
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_STOP => {
@@ -1272,6 +1278,9 @@ fn dispatch_global_koe_command(
                 key_skip,
                 ret_form.unwrap_or(0) != 0,
             );
+            if key_skip {
+                stage::mark_current_mwnd_clear_ready_for_voice_wait(ctx);
+            }
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_CHECK => {
@@ -2007,6 +2016,7 @@ fn dispatch_global_message_command(
             if let Some(s) = global_message_arg_str(args)
                 && !s.is_empty()
             {
+                stage::materialize_current_mwnd_clear_for_global_print(ctx);
                 syscom::append_current_save_message(ctx, s);
                 ctx.ui.show_message_bg(true);
                 ctx.ui.append_message(s);

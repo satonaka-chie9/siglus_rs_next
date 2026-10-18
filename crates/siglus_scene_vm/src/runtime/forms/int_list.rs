@@ -5,6 +5,8 @@ use crate::runtime::{CommandContext, Value};
 use super::codes::{self, intlist_op, intlistref_op};
 use super::prop_access;
 
+const MAX_LIST_STORAGE_WORDS: usize = 10_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntListTarget {
     Root,
@@ -156,7 +158,7 @@ fn ensure_compatible_access_capacity(
     // FLAG.CNT/GLOBAL_FLAG.CNT are capped at 10000 storage words in the
     // original engine. When Gameexe was unavailable, grow only inside that
     // legal envelope so valid titles are not constrained by the fallback 1000.
-    if required <= 10000 {
+    if required <= MAX_LIST_STORAGE_WORDS {
         let list = list_mut(ctx, form_id);
         if list.len() < required {
             log::warn!(
@@ -238,6 +240,44 @@ pub(super) fn bit_set(form_id: u32, list: &mut [i64], width: u32, index: i64, va
     list[word] = i64::from(next as i32);
 }
 
+pub(super) fn ensure_extendable_access_capacity(
+    list: &mut Vec<i64>,
+    width: u32,
+    index: i64,
+) -> bool {
+    let Some(required) = required_storage_words(width, index) else {
+        return false;
+    };
+    if required > list.len() {
+        if required > MAX_LIST_STORAGE_WORDS {
+            return false;
+        }
+        list.resize(required, 0);
+    }
+    true
+}
+
+// OBJECT.F starts empty; missing elements read as zero until an assignment grows it.
+pub(super) fn bit_get_extendable(form_id: u32, list: &[i64], width: u32, index: i64) -> i64 {
+    if required_storage_words(width, index)
+        .is_some_and(|required| required <= MAX_LIST_STORAGE_WORDS && required > list.len())
+    {
+        return 0;
+    }
+    bit_get(form_id, list, width, index)
+}
+
+pub(super) fn bit_set_extendable(
+    form_id: u32,
+    list: &mut Vec<i64>,
+    width: u32,
+    index: i64,
+    value: i64,
+) {
+    let _ = ensure_extendable_access_capacity(list, width, index);
+    bit_set(form_id, list, width, index, value);
+}
+
 pub(super) fn logical_size(storage_words: usize, width: u32) -> i64 {
     let per_word = 32usize / width as usize;
     storage_words.saturating_mul(per_word) as i64
@@ -300,16 +340,27 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(0));
         }
         Some(IntListTarget::Index { width, index }) => {
-            ensure_compatible_access_capacity(ctx, form_id, width, index);
             if al_id == 1 {
                 let value = args.first().and_then(Value::as_i64).unwrap_or(0);
-                let list = list_mut(ctx, form_id);
-                bit_set(form_id, list.as_mut_slice(), width, index, value);
+                if is_fixed(ctx, form_id) {
+                    ensure_compatible_access_capacity(ctx, form_id, width, index);
+                    let list = list_mut(ctx, form_id);
+                    bit_set(form_id, list.as_mut_slice(), width, index, value);
+                } else {
+                    let list = list_mut(ctx, form_id);
+                    bit_set_extendable(form_id, list, width, index, value);
+                }
                 ctx.push(Value::Int(0));
             } else {
                 let value = {
-                    let list = list_mut(ctx, form_id);
-                    bit_get(form_id, list.as_slice(), width, index)
+                    if is_fixed(ctx, form_id) {
+                        ensure_compatible_access_capacity(ctx, form_id, width, index);
+                        let list = list_mut(ctx, form_id);
+                        bit_get(form_id, list.as_slice(), width, index)
+                    } else {
+                        let list = list_mut(ctx, form_id);
+                        bit_get_extendable(form_id, list, width, index)
+                    }
                 };
                 ctx.push(Value::Int(value));
             }
@@ -343,18 +394,27 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                     script_params.get(2).and_then(Value::as_i64).unwrap_or(0)
                 };
                 if start <= end {
-                    ensure_compatible_access_capacity(ctx, form_id, width, end);
-                    let list = list_mut(ctx, form_id);
-                    for index in start..=end {
-                        bit_set(form_id, list.as_mut_slice(), width, index, value);
+                    if is_fixed(ctx, form_id) {
+                        ensure_compatible_access_capacity(ctx, form_id, width, end);
+                        let list = list_mut(ctx, form_id);
+                        for index in start..=end {
+                            bit_set(form_id, list.as_mut_slice(), width, index, value);
+                        }
+                    } else {
+                        let list = list_mut(ctx, form_id);
+                        for index in start..=end {
+                            bit_set_extendable(form_id, list, width, index, value);
+                        }
                     }
                 }
                 ctx.push(Value::Int(0));
             }
             intlist_op::SETS => {
                 let start = script_params.first().and_then(Value::as_i64).unwrap_or(0);
+                let fixed = is_fixed(ctx, form_id);
                 if let Some(last_offset) = script_params.len().checked_sub(2)
                     && let Some(last_index) = start.checked_add(last_offset as i64)
+                    && fixed
                 {
                     ensure_compatible_access_capacity(ctx, form_id, width, last_index);
                 }
@@ -368,13 +428,23 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                         );
                         break;
                     };
-                    bit_set(
-                        form_id,
-                        list.as_mut_slice(),
-                        width,
-                        index,
-                        value.as_i64().unwrap_or(0),
-                    );
+                    if fixed {
+                        bit_set(
+                            form_id,
+                            list.as_mut_slice(),
+                            width,
+                            index,
+                            value.as_i64().unwrap_or(0),
+                        );
+                    } else {
+                        bit_set_extendable(
+                            form_id,
+                            list,
+                            width,
+                            index,
+                            value.as_i64().unwrap_or(0),
+                        );
+                    }
                 }
                 ctx.push(Value::Int(0));
             }
@@ -405,6 +475,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::VmCallMeta;
+    use std::path::PathBuf;
 
     #[test]
     fn packed_access_uses_signed_i32_storage() {
@@ -427,6 +499,51 @@ mod tests {
         assert_eq!(words, before);
         assert_eq!(bit_get(25, &words, 8, 4), 0);
         assert_eq!(bit_get(25, &words, 16, -1), 0);
+    }
+
+    #[test]
+    fn extendable_access_defaults_missing_reads_and_grows_writes() {
+        let mut words = Vec::new();
+
+        assert_eq!(bit_get_extendable(111, &words, 32, 2), 0);
+        bit_set_extendable(111, &mut words, 32, 2, 17);
+
+        assert_eq!(words, vec![0, 0, 17]);
+        assert_eq!(bit_get_extendable(111, &words, 32, 2), 17);
+    }
+
+    #[test]
+    fn dispatch_grows_dynamic_lists_for_indexed_writes() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let form_id = 111;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![form_id as i32, codes::ELM_ARRAY, 2],
+            al_id: 1,
+            ret_form: 0,
+        });
+
+        dispatch(&mut ctx, form_id, &[Value::Int(17)]).unwrap();
+        assert_eq!(ctx.globals.int_lists[&form_id], vec![0, 0, 17]);
+
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![form_id as i32, codes::ELM_ARRAY, 4],
+            al_id: 0,
+            ret_form: 10,
+        });
+        dispatch(&mut ctx, form_id, &[]).unwrap();
+        assert!(matches!(ctx.stack.pop(), Some(Value::Int(0))));
+    }
+
+    #[test]
+    fn extendable_access_keeps_growth_within_storage_limit() {
+        let mut words = Vec::new();
+
+        assert!(!ensure_extendable_access_capacity(
+            &mut words,
+            32,
+            MAX_LIST_STORAGE_WORDS as i64
+        ));
+        assert!(words.is_empty());
     }
 
     #[test]

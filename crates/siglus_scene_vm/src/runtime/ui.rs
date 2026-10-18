@@ -55,15 +55,27 @@ pub struct MwndWindowRenderState {
 pub struct MwndWakuRuntime {
     pub bg_sprite: Option<SpriteId>,
     pub filter_sprite: Option<SpriteId>,
+    /// Name-frame (C_elm_mwnd_waku for MWND.NAME_WAKU_NO) background.
+    pub name_bg_sprite: Option<SpriteId>,
+    /// Name-frame filter image, e.g. anemoi's `_mw_name_filter` plate.
+    pub name_filter_sprite: Option<SpriteId>,
     pub bg_image: Option<ImageHandle>,
     pub filter_image: Option<ImageHandle>,
     pub solid_filter_image: Option<ImageHandle>,
+    pub name_bg_image: Option<ImageHandle>,
+    pub name_filter_image: Option<ImageHandle>,
     pub bg_file: Option<String>,
     pub filter_file: Option<String>,
+    pub name_bg_file: Option<String>,
+    pub name_filter_file: Option<String>,
     pub bg_size: Option<(u32, u32)>,
     pub filter_size: Option<(u32, u32)>,
+    pub name_bg_size: Option<(u32, u32)>,
+    pub name_filter_size: Option<(u32, u32)>,
     pub bg_center: (i32, i32),
     pub filter_center: (i32, i32),
+    pub name_bg_center: (i32, i32),
+    pub name_filter_center: (i32, i32),
     pub filter_margin: (i64, i64, i64, i64),
     pub filter_color: (u8, u8, u8, u8),
     pub filter_config_color: bool,
@@ -444,6 +456,8 @@ pub struct MwndGlyphProjection {
 pub struct MwndProjectionState {
     pub bg_file: Option<String>,
     pub filter_file: Option<String>,
+    pub name_waku_file: Option<String>,
+    pub name_filter_file: Option<String>,
     pub filter_margin: Option<(i64, i64, i64, i64)>,
     pub filter_color: Option<(u8, u8, u8, u8)>,
     pub filter_config_color: bool,
@@ -662,6 +676,42 @@ impl UiRuntime {
             .expect("ui_layer exists")
             .create_sprite();
         self.mwnd.waku.filter_sprite = Some(sprite_id);
+        sprite_id
+    }
+
+    fn ensure_name_bg_sprite(
+        &mut self,
+        layers: &mut crate::layer::LayerManager,
+        ui_layer: LayerId,
+    ) -> SpriteId {
+        if let Some(id) = self.mwnd.waku.name_bg_sprite
+            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
+        {
+            return id;
+        }
+        let sprite_id = layers
+            .layer_mut(ui_layer)
+            .expect("ui_layer exists")
+            .create_sprite();
+        self.mwnd.waku.name_bg_sprite = Some(sprite_id);
+        sprite_id
+    }
+
+    fn ensure_name_filter_sprite(
+        &mut self,
+        layers: &mut crate::layer::LayerManager,
+        ui_layer: LayerId,
+    ) -> SpriteId {
+        if let Some(id) = self.mwnd.waku.name_filter_sprite
+            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
+        {
+            return id;
+        }
+        let sprite_id = layers
+            .layer_mut(ui_layer)
+            .expect("ui_layer exists")
+            .create_sprite();
+        self.mwnd.waku.name_filter_sprite = Some(sprite_id);
         sprite_id
     }
 
@@ -1002,6 +1052,20 @@ impl UiRuntime {
             .chars()
             .next()
             .is_some()
+    }
+
+    /// The name-frame plate is only drawn while a character name is shown.
+    fn name_frame_visible(&self) -> bool {
+        if !self.mwnd.name.text.as_deref().unwrap_or("").is_empty() {
+            return true;
+        }
+        self.mwnd.name.glyphs.iter().any(|g| g.appeared)
+            || self
+                .mwnd
+                .name
+                .glyph_layers
+                .iter()
+                .any(|runtime| runtime.source_index.is_some())
     }
 
     fn message_fully_revealed(&self) -> bool {
@@ -1500,6 +1564,8 @@ impl UiRuntime {
         let ui_layer = Self::ensure_layer(layers, &mut self.mwnd.layer);
         let bg_sprite = self.ensure_msg_bg_sprite(layers, ui_layer);
         let filter_sprite = self.ensure_msg_filter_sprite(layers, ui_layer);
+        let name_bg_sprite = self.ensure_name_bg_sprite(layers, ui_layer);
+        let name_filter_sprite = self.ensure_name_filter_sprite(layers, ui_layer);
         let face_sprite = self.ensure_msg_face_sprite(layers, ui_layer);
         let key_icon_sprite = self.ensure_key_icon_sprite(layers, ui_layer);
         let msg_shadow_sprite =
@@ -1564,6 +1630,43 @@ impl UiRuntime {
                 s.size_mode = SpriteSizeMode::Explicit { width, height };
             }
             apply_anim(s, fx, fy, 1_000_005);
+        }
+
+        // C_elm_mwnd::restruct_name_waku() also owns a second waku tree for
+        // the character-name plate (MWND.NAME_WAKU_NO -> WAKU.nnn). Its frame
+        // rect is name_window_rect and its background comes from that
+        // template's WAKU_FILE / FILTER_FILE.
+        let ((name_fx, name_fy, name_fw, name_fh), _) = self.name_layout(w, h);
+        if let Some(s) = layers
+            .layer_mut(ui_layer)
+            .and_then(|l| l.sprite_mut(name_bg_sprite))
+        {
+            s.size_mode = if self.mwnd.waku.name_bg_image.is_some() {
+                SpriteSizeMode::Intrinsic
+            } else {
+                SpriteSizeMode::Explicit {
+                    width: name_fw,
+                    height: name_fh,
+                }
+            };
+            let (cx, cy) = self.mwnd.waku.name_bg_center;
+            apply_anim(s, name_fx - cx, name_fy - cy, 1_000_002);
+        }
+
+        if let Some(s) = layers
+            .layer_mut(ui_layer)
+            .and_then(|l| l.sprite_mut(name_filter_sprite))
+        {
+            s.size_mode = if self.mwnd.waku.name_filter_image.is_some() {
+                SpriteSizeMode::Intrinsic
+            } else {
+                SpriteSizeMode::Explicit {
+                    width: name_fw,
+                    height: name_fh,
+                }
+            };
+            let (cx, cy) = self.mwnd.waku.name_filter_center;
+            apply_anim(s, name_fx - cx, name_fy - cy, 1_000_003);
         }
 
         let face_rect = self.face_rect(w, h);
@@ -1963,6 +2066,36 @@ impl UiRuntime {
             }
         }
 
+        let name_frame_visible = self.name_frame_visible();
+        if let Some(sprite_id) = self.mwnd.waku.name_bg_sprite
+            && let Some(s) = layers
+                .layer_mut(ui_layer)
+                .and_then(|l| l.sprite_mut(sprite_id))
+        {
+            s.visible = mwnd_visible && name_frame_visible && self.mwnd.waku.name_bg_image.is_some();
+            s.image_id = self.mwnd.waku.name_bg_image.clone();
+            s.alpha = anim_alpha;
+        }
+        if let Some(sprite_id) = self.mwnd.waku.name_filter_sprite
+            && let Some(s) = layers
+                .layer_mut(ui_layer)
+                .and_then(|l| l.sprite_mut(sprite_id))
+        {
+            let image_id = self.mwnd.waku.name_filter_image.clone();
+            s.visible = mwnd_visible && name_frame_visible && image_id.is_some();
+            s.image_id = image_id;
+            s.alpha = anim_alpha;
+            s.tr = 255;
+            s.color_rate = 0;
+            s.color_r = 255;
+            s.color_g = 255;
+            s.color_b = 255;
+            s.color_add_r = 0;
+            s.color_add_g = 0;
+            s.color_add_b = 0;
+            s.mask_mode = 0;
+        }
+
         if let Some(sprite_id) = self.mwnd.face.sprite
             && let Some(s) = layers
                 .layer_mut(ui_layer)
@@ -2291,7 +2424,7 @@ impl UiRuntime {
                 return None;
             }
             let rep = match sentinel_order {
-                1_000_000 | 1_000_030 => waku_rep,
+                1_000_000 | 1_000_002 | 1_000_003 | 1_000_030 => waku_rep,
                 1_000_005 => filter_rep,
                 1_000_008 => face_rep,
                 1_000_010 | 1_000_020 => shadow_rep,
@@ -2503,6 +2636,27 @@ impl UiRuntime {
         self.mwnd.waku.filter_config_color = proj.filter_config_color;
         self.mwnd.waku.filter_config_tr = proj.filter_config_tr;
 
+        let name_bg_file = proj
+            .name_waku_file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.mwnd.waku.name_bg_file != name_bg_file {
+            self.mwnd.waku.name_bg_file = name_bg_file;
+            self.mwnd.waku.name_bg_image = None;
+            self.mwnd.waku.name_bg_size = None;
+        }
+        let name_filter_file = proj
+            .name_filter_file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.mwnd.waku.name_filter_file != name_filter_file {
+            self.mwnd.waku.name_filter_file = name_filter_file;
+            self.mwnd.waku.name_filter_image = None;
+            self.mwnd.waku.name_filter_size = None;
+        }
+
         if self.mwnd.key_icon.key_file != proj.key_icon_file
             || self.mwnd.key_icon.page_file != proj.page_icon_file
         {
@@ -2686,12 +2840,18 @@ impl UiRuntime {
         self.mwnd.window.fuchi_color = None;
         self.mwnd.waku.bg_file = None;
         self.mwnd.waku.filter_file = None;
+        self.mwnd.waku.name_bg_file = None;
+        self.mwnd.waku.name_filter_file = None;
         self.mwnd.projection_active = false;
         self.mwnd.waku.bg_image = None;
         self.mwnd.waku.filter_image = None;
         self.mwnd.waku.solid_filter_image = None;
+        self.mwnd.waku.name_bg_image = None;
+        self.mwnd.waku.name_filter_image = None;
         self.mwnd.waku.bg_size = None;
         self.mwnd.waku.filter_size = None;
+        self.mwnd.waku.name_bg_size = None;
+        self.mwnd.waku.name_filter_size = None;
         self.mwnd.waku.filter_margin = (0, 0, 0, 0);
         self.mwnd.waku.filter_color = (0, 0, 255, 128);
         self.mwnd.waku.filter_config_color = true;
@@ -2772,6 +2932,21 @@ impl UiRuntime {
         }
         self.mwnd.name.text = None;
         self.mwnd.name.glyphs.clear();
+        // Clear baked images synchronously so the old name cannot be drawn
+        // for one more frame before refresh_text_images runs. This ghost is
+        // especially visible on low-FPS Android.
+        for runtime in &mut self.mwnd.name.glyph_layers {
+            runtime.source_index = None;
+            runtime.shadow_image = None;
+            runtime.fuchi_image = None;
+            runtime.body_image = None;
+            runtime.shadow_offset = (0, 0);
+            runtime.fuchi_offset = (0, 0);
+            runtime.body_offset = (0, 0);
+        }
+        self.mwnd.name.shadow_image = None;
+        self.mwnd.name.fuchi_image = None;
+        self.mwnd.name.text_image = None;
         self.mwnd.name.text_dirty = true;
     }
 
@@ -2783,6 +2958,20 @@ impl UiRuntime {
         self.mwnd.msg.text = None;
         self.mwnd.msg.glyphs.clear();
         self.mwnd.msg.glyph_offset = (0, 0);
+        // Same as clear_name: drop glyph and baked images immediately so the
+        // previous page cannot overlap the next page for a frame.
+        for runtime in &mut self.mwnd.msg.glyph_layers {
+            runtime.source_index = None;
+            runtime.shadow_image = None;
+            runtime.fuchi_image = None;
+            runtime.body_image = None;
+            runtime.shadow_offset = (0, 0);
+            runtime.fuchi_offset = (0, 0);
+            runtime.body_offset = (0, 0);
+        }
+        self.mwnd.msg.shadow_image = None;
+        self.mwnd.msg.fuchi_image = None;
+        self.mwnd.msg.text_image = None;
         self.mwnd.msg.text_dirty = true;
         self.mwnd.msg.visible_chars = 0;
         self.mwnd.msg.reveal_base = 0;
@@ -3081,6 +3270,51 @@ impl UiRuntime {
             let (r, g, b, _a) = self.mwnd.waku.filter_color;
             self.mwnd.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
         }
+
+        fn load_waku_image(
+            images: &mut crate::image_manager::ImageManager,
+            project_dir: &Path,
+            raw: &str,
+        ) -> Option<ImageHandle> {
+            let path = project_dir.join(raw);
+            if let Ok(id) = images.load_file(Path::new(raw), 0) {
+                return Some(id);
+            }
+            if let Ok(id) = images.load_file(&path, 0) {
+                return Some(id);
+            }
+            if let Ok(id) = images.load_g00(raw, 0) {
+                return Some(id);
+            }
+            images.load_bg(raw).ok()
+        }
+
+        if self.mwnd.waku.name_bg_image.is_none()
+            && let Some(raw) = self.mwnd.waku.name_bg_file.as_deref()
+            && !raw.is_empty()
+            && let Some(id) = load_waku_image(images, project_dir, raw)
+        {
+            self.mwnd.waku.name_bg_image = Some(id);
+        }
+        if let Some(ref id) = self.mwnd.waku.name_bg_image
+            && let Some(img) = images.get(id)
+        {
+            self.mwnd.waku.name_bg_size = Some((img.width, img.height));
+        }
+
+        if self.mwnd.waku.name_filter_image.is_none()
+            && let Some(raw) = self.mwnd.waku.name_filter_file.as_deref()
+            && !raw.is_empty()
+            && let Some(id) = load_waku_image(images, project_dir, raw)
+        {
+            self.mwnd.waku.name_filter_image = Some(id);
+        }
+        if let Some(ref id) = self.mwnd.waku.name_filter_image
+            && let Some(img) = images.get(id)
+        {
+            self.mwnd.waku.name_filter_size = Some((img.width, img.height));
+        }
+
         self.mwnd.waku.bg_center = self
             .mwnd
             .waku
@@ -3093,6 +3327,22 @@ impl UiRuntime {
             .mwnd
             .waku
             .filter_image
+            .as_ref()
+            .and_then(|id| images.get(id))
+            .map(|img| (img.center_x, img.center_y))
+            .unwrap_or_default();
+        self.mwnd.waku.name_bg_center = self
+            .mwnd
+            .waku
+            .name_bg_image
+            .as_ref()
+            .and_then(|id| images.get(id))
+            .map(|img| (img.center_x, img.center_y))
+            .unwrap_or_default();
+        self.mwnd.waku.name_filter_center = self
+            .mwnd
+            .waku
+            .name_filter_image
             .as_ref()
             .and_then(|id| images.get(id))
             .map(|img| (img.center_x, img.center_y))
@@ -3403,8 +3653,17 @@ impl UiRuntime {
                     TextSpriteLayer::Body,
                 );
                 self.mwnd.msg.glyph_offset = (0, 0);
+                // When falling back to the whole-line bake, drop stale per-glyph
+                // images as well. Keeping only source_index=None would leave old
+                // ImageHandles alive as replace targets.
                 for runtime in &mut self.mwnd.msg.glyph_layers {
                     runtime.source_index = None;
+                    runtime.shadow_image = None;
+                    runtime.fuchi_image = None;
+                    runtime.body_image = None;
+                    runtime.shadow_offset = (0, 0);
+                    runtime.fuchi_offset = (0, 0);
+                    runtime.body_offset = (0, 0);
                 }
             } else {
                 // C_elm_mwnd_msg::get_sprite_tree appends every character's
@@ -3477,6 +3736,12 @@ impl UiRuntime {
                 );
                 for runtime in &mut self.mwnd.name.glyph_layers {
                     runtime.source_index = None;
+                    runtime.shadow_image = None;
+                    runtime.fuchi_image = None;
+                    runtime.body_image = None;
+                    runtime.shadow_offset = (0, 0);
+                    runtime.fuchi_offset = (0, 0);
+                    runtime.body_offset = (0, 0);
                 }
             } else {
                 Self::refresh_projected_glyph_layers(
@@ -4211,7 +4476,7 @@ impl UiRuntime {
                 }
                 s.x = projection.window_x + entry.x;
                 s.y = projection.window_y + entry.y;
-                s.order = msg_back_packed_sorter_key(projection.order, 0);
+                s.order = msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep);
                 s.alpha = 255;
                 s.tr = 255;
                 s.alpha_test = false;

@@ -844,6 +844,14 @@ impl Graphics {
         w.str(&name);
         w.i32(x);
         w.i32(y);
+        // Added later: the drawing mode the script was left in. Without it a
+        // load keeps the mode of the scene that loaded (the title's manual
+        // mode), and the restored scene is never redrawn.
+        w.i32(match self.draw_mode {
+            DrawMode::Auto => 0,
+            DrawMode::SemiAuto => 1,
+            DrawMode::Manual => 2,
+        });
     }
 
     pub fn load(&mut self, r: &mut Reader, resources: &Resources) -> Result<()> {
@@ -899,8 +907,22 @@ impl Graphics {
                 self.hik = Some(renderer);
             }
         }
+        if !r.is_empty() {
+            self.draw_mode = match r.i32()? {
+                1 => DrawMode::SemiAuto,
+                2 => DrawMode::Manual,
+                _ => DrawMode::Auto,
+            };
+        } else {
+            // Older saves do not say: fall back to the interpreter's own
+            // default instead of keeping the mode of the loading scene.
+            self.draw_mode = DrawMode::Auto;
+        }
         self.transition_frame = None;
         self.dirty = true;
+        // The frame on screen belongs to the scene that did the load, so the
+        // restored one has to be composed even in manual drawing mode.
+        self.refresh_requested = true;
         self.take_savepoint();
         Ok(())
     }
@@ -1037,5 +1059,33 @@ mod tests {
         assert!(graphics.fg[2].is_some());
         assert!(graphics.fg[3].is_some());
         assert!(graphics.bg[3].is_none());
+    }
+
+    #[test]
+    fn draw_mode_round_trips_through_a_save() {
+        let gameexe = Gameexe::default();
+        let root = std::path::Path::new("");
+        let resources = Resources::new(root, &gameexe, crate::nls::Nls::Sjis);
+        let mut saved = Graphics::new(&gameexe, FontSet::empty());
+        saved.draw_mode = DrawMode::Manual;
+        let mut w = Writer::new();
+        saved.save(&mut w);
+
+        let mut restored = Graphics::new(&gameexe, FontSet::empty());
+        restored
+            .load(&mut Reader::new(&w.bytes), &resources)
+            .unwrap();
+        assert_eq!(restored.draw_mode, DrawMode::Manual);
+        // The frame on screen is from the scene that did the load.
+        assert!(restored.refresh_requested);
+
+        // Saves written before the drawing mode was stored end right before
+        // it; they fall back to auto drawing instead of keeping the mode of
+        // whichever scene did the load.
+        let mut restored = Graphics::new(&gameexe, FontSet::empty());
+        restored.draw_mode = DrawMode::Manual;
+        let old = &w.bytes[..w.bytes.len() - 4];
+        restored.load(&mut Reader::new(old), &resources).unwrap();
+        assert_eq!(restored.draw_mode, DrawMode::Auto);
     }
 }

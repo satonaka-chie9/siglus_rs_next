@@ -355,7 +355,7 @@ impl<'a> SceneVm<'a> {
         let hide_moji_cnt = rd.i32()? as i64;
         let debug_msg = rd.string()?;
         let ruby = rd.string()?;
-        let mut glyphs = rd.extend_items(Self::read_early_mwnd_glyph)?;
+        let mut glyphs = Self::read_cpp_nullable_extend_items(rd, 1, Self::read_early_mwnd_glyph)?;
         let mut body_index = 0usize;
         for glyph in &mut glyphs {
             if !glyph.ruby {
@@ -518,7 +518,7 @@ impl<'a> SceneVm<'a> {
         let capture_flag = rd.bool()?;
         let sel_start_call_scn = rd.string()?;
         let sel_start_call_z_no = rd.i32()? as i64;
-        let choices = rd.extend_items(|rd| {
+        let read_choice = |rd: &mut crate::original_save::OriginalStreamReader<'_>| {
             let item_template_no = rd.i32()? as i64;
             let base_file = rd.string()?;
             let filter_file = rd.string()?;
@@ -542,7 +542,12 @@ impl<'a> SceneVm<'a> {
                 size: (0, 0),
                 glyphs,
             })
-        })?;
+        };
+        let choices = if rd.layout == crate::original_save::NativeLocalLayout::Legacy {
+            Self::read_cpp_nullable_extend_items(rd, 1, read_choice)?
+        } else {
+            rd.extend_items(read_choice)?
+        };
         let cursor = choices
             .iter()
             .position(|choice| choice.item_type == 1)

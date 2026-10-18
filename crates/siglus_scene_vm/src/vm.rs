@@ -6,7 +6,7 @@ mod short_save;
 use crate::original_save::NativeLocalLayout;
 mod indexed_save;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -9268,16 +9268,23 @@ impl<'a> SceneVm<'a> {
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<runtime::globals::ObjectFrameActionState> {
         let end_time = rd.i32()? as i64;
+        let real_time_flag = if rd.layout != NativeLocalLayout::Current {
+            let flag = rd.bool()?;
+            rd.skip(3)?;
+            flag
+        } else {
+            false
+        };
         let scn_name = rd.string()?;
         let cmd_name = rd.string()?;
-        let args = rd.extend_items(|rd| Self::read_cpp_value_prop(rd))?;
+        let args = Self::read_cpp_nullable_extend_items(rd, 1, Self::read_cpp_value_prop)?;
         let counter = Self::read_cpp_counter_param(rd)?;
         Ok(runtime::globals::ObjectFrameActionState {
             scn_name,
             cmd_name,
             counter,
             end_time,
-            real_time_flag: false,
+            real_time_flag,
             end_flag: false,
             args,
         })
@@ -9360,7 +9367,32 @@ impl<'a> SceneVm<'a> {
     fn read_cpp_int_event_extend_list(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<Vec<runtime::int_event::IntEvent>> {
-        rd.extend_items(|rd| Self::read_cpp_int_event_raw(rd))
+        Self::read_cpp_nullable_extend_items(rd, 44, Self::read_cpp_int_event_raw)
+    }
+
+    fn read_cpp_nullable_extend_items<'b, T, F>(
+        rd: &mut crate::original_save::OriginalStreamReader<'b>,
+        min_record_bytes: usize,
+        mut read_one: F,
+    ) -> Result<Vec<T>>
+    where
+        F: FnMut(&mut crate::original_save::OriginalStreamReader<'b>) -> Result<T>,
+    {
+        let count = rd.i32()?;
+        if count == -1 {
+            rd.skip(8)?;
+            return Ok(Vec::new());
+        }
+        if count < 0 || count as usize > rd.remaining().len() / min_record_bytes {
+            bail!("invalid extended-list count {count}");
+        }
+        (0..count).map(|_| read_one(rd)).collect()
+    }
+
+    fn read_cpp_object_f_list(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<Vec<i64>> {
+        Self::read_cpp_nullable_extend_items(rd, 4, |rd| rd.i32().map(i64::from))
     }
 
     fn write_cpp_group(
@@ -9766,32 +9798,39 @@ impl<'a> SceneVm<'a> {
         obj.base.alpha_blend = rd.i32()? as i64;
         obj.base.blend = rd.i32()? as i64;
         let _flags = rd.i32()?;
-        obj.runtime.prop_event_lists.x_rep = Self::read_cpp_int_event_extend_list(rd)?;
-        obj.runtime.prop_event_lists.y_rep = Self::read_cpp_int_event_extend_list(rd)?;
-        obj.runtime.prop_event_lists.z_rep = Self::read_cpp_int_event_extend_list(rd)?;
-        obj.runtime.prop_event_lists.tr_rep = Self::read_cpp_int_event_extend_list(rd)?;
-        obj.runtime.prop_lists.f = rd.extend_i32_list()?;
-        let file_name = rd.string()?;
+        obj.runtime.prop_event_lists.x_rep =
+            Self::read_cpp_int_event_extend_list(rd).context("object x_rep")?;
+        obj.runtime.prop_event_lists.y_rep =
+            Self::read_cpp_int_event_extend_list(rd).context("object y_rep")?;
+        obj.runtime.prop_event_lists.z_rep =
+            Self::read_cpp_int_event_extend_list(rd).context("object z_rep")?;
+        obj.runtime.prop_event_lists.tr_rep =
+            Self::read_cpp_int_event_extend_list(rd).context("object tr_rep")?;
+        obj.runtime.prop_lists.f = Self::read_cpp_object_f_list(rd).context("object F list")?;
+        let file_name = rd.string().context("object file name")?;
         obj.file_name = if file_name.is_empty() {
             None
         } else {
             Some(file_name)
         };
-        let string_value = rd.string()?;
+        let string_value = rd.string().context("object string value")?;
         obj.string_value = if string_value.is_empty() {
             None
         } else {
             Some(string_value)
         };
-        obj.button.decided_action_scn_name = rd.string()?;
-        obj.button.decided_action_cmd_name = rd.string()?;
+        obj.button.decided_action_scn_name = rd.string().context("object decided action scene")?;
+        obj.button.decided_action_cmd_name =
+            rd.string().context("object decided action command")?;
         if obj.object_type == 12 {
             for timeline in &mut obj.emote.timeline_names {
                 *timeline = rd.string()?;
             }
         }
-        obj.frame_action = Self::read_cpp_frame_action(rd)?;
-        obj.frame_action_ch = rd.extend_items(|rd| Self::read_cpp_frame_action(rd))?;
+        obj.frame_action = Self::read_cpp_frame_action(rd).context("object frame action")?;
+        obj.frame_action_ch =
+            Self::read_cpp_nullable_extend_items(rd, 36, Self::read_cpp_frame_action)
+                .context("object frame action channel list")?;
         let gan_file = rd.string()?;
         obj.gan_file = if gan_file.is_empty() {
             None
@@ -9803,7 +9842,9 @@ impl<'a> SceneVm<'a> {
             // bools, even for an object with no animation.
             obj.gan.read_original_work(rd)?;
         }
-        obj.runtime.child_objects = rd.extend_items(|rd| Self::read_cpp_object(rd))?;
+        obj.runtime.child_objects =
+            Self::read_cpp_nullable_extend_items(rd, 1, Self::read_cpp_object)
+                .context("object child list")?;
         obj.used = obj.object_type != 0 || obj.file_name.is_some() || obj.string_value.is_some();
         Ok(obj)
     }
@@ -9967,7 +10008,7 @@ impl<'a> SceneVm<'a> {
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
         m: &mut runtime::globals::MwndState,
     ) -> Result<runtime::globals::MwndMessagePageState> {
-        if rd.layout.uses_early_records() {
+        if rd.layout.uses_early_records() || rd.layout == NativeLocalLayout::Legacy {
             return Self::read_early_mwnd_message(rd, m);
         }
         let cnt_x = rd.i32()? as i64;
@@ -10485,8 +10526,11 @@ impl<'a> SceneVm<'a> {
 
         let message_count = rd.i32()?.max(0) as usize;
         let mut pages = Vec::with_capacity(message_count.max(1));
-        for _ in 0..message_count {
-            pages.push(Self::read_cpp_mwnd_message(rd, &mut m)?);
+        for page_idx in 0..message_count {
+            pages.push(
+                Self::read_cpp_mwnd_message(rd, &mut m)
+                    .with_context(|| format!("message page {page_idx}"))?,
+            );
         }
         let active_index = m
             .target_msg_no
@@ -10912,7 +10956,7 @@ impl<'a> SceneVm<'a> {
     fn read_cpp_btn_select(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<runtime::globals::BtnSelectRuntimeState> {
-        if rd.layout.uses_early_records() {
+        if rd.layout.uses_early_records() || rd.layout == NativeLocalLayout::Legacy {
             return Self::read_early_btn_select(rd);
         }
         let template_no = rd.i32()? as i64;
@@ -11055,13 +11099,61 @@ impl<'a> SceneVm<'a> {
             initialized_from_gameexe: true,
             ..Default::default()
         };
-
         st.group_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_group(rd))?);
-        st.object_lists
-            .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_object(rd))?);
-        st.mwnd_lists
-            .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_mwnd(rd))?);
+        let mut object_idx = 0usize;
+        let objects = rd.fixed_items(|rd| {
+            let index = object_idx;
+            object_idx += 1;
+            Self::read_cpp_object(rd).with_context(|| format!("stage {stage_idx} object {index}"))
+        })?;
+        st.object_lists.insert(stage_idx, objects);
+        let mwnds = if rd.layout == NativeLocalLayout::Legacy {
+            let mut current_reader = rd.clone();
+            let mut current_index = 0usize;
+            match current_reader.fixed_items(|rd| {
+                let index = current_index;
+                current_index += 1;
+                Self::read_cpp_mwnd(rd)
+                    .with_context(|| format!("stage {stage_idx} message window {index}"))
+            }) {
+                Ok(mwnds) => {
+                    *rd = current_reader;
+                    mwnds
+                }
+                Err(current_error) => {
+                    let mut short_reader = rd.clone();
+                    let mut short_index = 0usize;
+                    match short_reader.fixed_items(|rd| {
+                        let index = short_index;
+                        short_index += 1;
+                        Self::read_short_mwnd(rd)
+                            .with_context(|| format!("stage {stage_idx} message window {index}"))
+                    }) {
+                        Ok(mwnds) => {
+                            *rd = short_reader;
+                            mwnds
+                        }
+                        Err(short_error) => {
+                            let count = rd.skip_fixed_array()?;
+                            log::warn!(
+                                "legacy save stage {stage_idx} has an unsupported message-window layout; skipped {count} message windows (current reader: {current_error:#}; short reader: {short_error:#})"
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut mwnd_idx = 0usize;
+            rd.fixed_items(|rd| {
+                let index = mwnd_idx;
+                mwnd_idx += 1;
+                Self::read_cpp_mwnd(rd)
+                    .with_context(|| format!("stage {stage_idx} message window {index}"))
+            })?
+        };
+        st.mwnd_lists.insert(stage_idx, mwnds);
         let btn_select = Self::read_cpp_btn_select(rd)?;
         st.btn_select_states.insert(stage_idx, btn_select.clone());
         let mut world_no = 0i32;
@@ -11076,6 +11168,114 @@ impl<'a> SceneVm<'a> {
         st.quake_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_quake(rd))?);
         Ok((st, btn_select))
+    }
+
+    fn read_legacy_stage_array<T, F, G>(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+        stage_idx: i64,
+        name: &str,
+        mut read_one: F,
+        mut read_alternate: G,
+    ) -> Result<Vec<T>>
+    where
+        F: FnMut(&mut crate::original_save::OriginalStreamReader<'_>) -> Result<T>,
+        G: FnMut(&mut crate::original_save::OriginalStreamReader<'_>) -> Result<T>,
+    {
+        let mut candidate = rd.clone();
+        match candidate.fixed_items(|rd| read_one(rd)) {
+            Ok(items) => {
+                *rd = candidate;
+                Ok(items)
+            }
+            Err(primary_error) => {
+                let mut alternate = rd.clone();
+                match alternate.fixed_items(|rd| read_alternate(rd)) {
+                    Ok(items) => {
+                        *rd = alternate;
+                        Ok(items)
+                    }
+                    Err(alternate_error) => {
+                        let count = rd.skip_fixed_array().with_context(|| {
+                            format!("skip unsupported legacy stage {stage_idx} {name} list")
+                        })?;
+                        log::warn!(
+                            "legacy save stage {stage_idx} has an unsupported {name} layout; skipped {count} entries (current reader: {primary_error:#}; alternate reader: {alternate_error:#})"
+                        );
+                        Ok(Vec::new())
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_legacy_stage_pair(
+        &mut self,
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<(
+        runtime::globals::StageFormState,
+        runtime::globals::BtnSelectRuntimeState,
+        runtime::globals::StageFormState,
+        runtime::globals::BtnSelectRuntimeState,
+    )> {
+        let mut stages = [
+            runtime::globals::StageFormState {
+                initialized_from_gameexe: true,
+                ..Default::default()
+            },
+            runtime::globals::StageFormState {
+                initialized_from_gameexe: true,
+                ..Default::default()
+            },
+        ];
+
+        // Legacy streams store both stages' lists before either stage's selector.
+        for (stage_idx, stage) in stages.iter_mut().enumerate() {
+            let stage_idx = stage_idx as i64;
+            stage
+                .group_lists
+                .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_group(rd))?);
+            stage.object_lists.insert(
+                stage_idx,
+                Self::read_legacy_stage_array(
+                    rd,
+                    stage_idx,
+                    "object",
+                    Self::read_cpp_object,
+                    |rd| {
+                        rd.layout = NativeLocalLayout::Early;
+                        let result = Self::read_early_object(rd);
+                        rd.layout = NativeLocalLayout::Legacy;
+                        result
+                    },
+                )?,
+            );
+            stage.mwnd_lists.insert(
+                stage_idx,
+                Self::read_legacy_stage_array(
+                    rd,
+                    stage_idx,
+                    "message-window",
+                    Self::read_cpp_mwnd,
+                    |rd| {
+                        rd.layout = NativeLocalLayout::ShortElements;
+                        let result = Self::read_short_mwnd(rd);
+                        rd.layout = NativeLocalLayout::Legacy;
+                        result
+                    },
+                )?,
+            );
+        }
+
+        let back_btn_select = Self::read_cpp_btn_select(rd)?;
+        let front_btn_select = Self::read_cpp_btn_select(rd)?;
+        // The legacy selector records are byte-aligned before the screen POD.
+        rd.skip(2)?;
+        Ok((
+            stages[0].clone(),
+            back_btn_select,
+            stages[1].clone(),
+            front_btn_select,
+        ))
     }
 
     fn write_cpp_screen(&self, w: &mut crate::original_save::OriginalStreamWriter) {
@@ -11098,7 +11298,11 @@ impl<'a> SceneVm<'a> {
     fn read_cpp_screen(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<runtime::globals::ScreenFormState> {
-        let effect_list = rd.fixed_items(|rd| Self::read_cpp_effect(rd))?;
+        let effect_list = if rd.layout == NativeLocalLayout::Legacy {
+            Self::read_cpp_nullable_extend_items(rd, 640, Self::read_cpp_effect)?
+        } else {
+            rd.fixed_items(|rd| Self::read_cpp_effect(rd))?
+        };
         let mut shake = runtime::globals::ScreenShakeState {
             shake_no: rd.i32()?,
             cur_time: rd.i32()?,
@@ -11106,7 +11310,11 @@ impl<'a> SceneVm<'a> {
             cur_y: rd.i32()?,
         };
 
-        let quake_list = rd.fixed_items(|rd| Self::read_cpp_quake(rd))?;
+        let quake_list = if rd.layout == NativeLocalLayout::Legacy {
+            Self::read_cpp_nullable_extend_items(rd, 56, Self::read_cpp_quake)?
+        } else {
+            rd.fixed_items(|rd| Self::read_cpp_quake(rd))?
+        };
         Ok(runtime::globals::ScreenFormState {
             effect_list,
             quake_list,
@@ -11518,7 +11726,11 @@ impl<'a> SceneVm<'a> {
             .frame_actions
             .insert(self.ctx.ids.form_global_frame_action, frame_action);
 
-        let frame_action_ch = rd.fixed_items(|rd| Self::read_cpp_frame_action(rd))?;
+        let frame_action_ch = if rd.layout == NativeLocalLayout::Legacy {
+            Self::read_cpp_nullable_extend_items(rd, 1, Self::read_cpp_frame_action)?
+        } else {
+            rd.fixed_items(|rd| Self::read_cpp_frame_action(rd))?
+        };
         if !frame_action_ch.is_empty() {
             self.ctx
                 .globals
@@ -11526,7 +11738,11 @@ impl<'a> SceneVm<'a> {
                 .insert(self.ctx.ids.form_global_frame_action_ch, frame_action_ch);
         }
 
-        let g00buf_files = rd.fixed_items(|rd| rd.string())?;
+        let g00buf_files = if rd.layout == NativeLocalLayout::Legacy {
+            Self::read_cpp_nullable_extend_items(rd, 1, |rd| rd.string())?
+        } else {
+            rd.fixed_items(|rd| rd.string())?
+        };
         self.ctx.globals.g00buf.clear();
         self.ctx.globals.g00buf_names.clear();
         self.ctx.globals.g00buf.resize(g00buf_files.len(), None);
@@ -11545,6 +11761,19 @@ impl<'a> SceneVm<'a> {
 
         let masks = if rd.layout == NativeLocalLayout::ShortElements {
             Vec::new()
+        } else if rd.layout == NativeLocalLayout::Legacy {
+            Self::read_cpp_nullable_extend_items(rd, 1, |rd| {
+                let x_event = Self::read_cpp_int_event_raw(rd)?;
+                let y_event = Self::read_cpp_int_event_raw(rd)?;
+                let name = rd.string()?;
+                Ok(runtime::globals::MaskState {
+                    name: if name.is_empty() { None } else { Some(name) },
+                    x_event,
+                    y_event,
+                    extra_int: Default::default(),
+                    script_events: Default::default(),
+                })
+            })?
         } else {
             rd.fixed_items(|rd| {
                 let x_event = Self::read_cpp_int_event_raw(rd)?;
@@ -11578,8 +11807,14 @@ impl<'a> SceneVm<'a> {
             st.world_lists.insert(0, worlds.clone());
             st.world_lists.insert(1, worlds);
         }
-        let (back, back_btn_select) = self.read_saved_stage(rd, 0)?;
-        let (front, front_btn_select) = self.read_saved_stage(rd, 1)?;
+        let (back, back_btn_select, front, front_btn_select) =
+            if rd.layout == NativeLocalLayout::Legacy {
+                self.read_legacy_stage_pair(rd)?
+            } else {
+                let (back, back_btn_select) = self.read_saved_stage(rd, 0)?;
+                let (front, front_btn_select) = self.read_saved_stage(rd, 1)?;
+                (back, back_btn_select, front, front_btn_select)
+            };
         st.initialized_from_gameexe = true;
         st.group_lists.extend(back.group_lists);
         st.object_lists.extend(back.object_lists);
@@ -11632,7 +11867,13 @@ impl<'a> SceneVm<'a> {
                 .insert(self.ctx.ids.form_global_pcm_event, pcm_events);
         }
 
-        let mut editboxes = rd.fixed_items(|rd| Self::read_cpp_editbox(rd))?;
+        let mut editboxes = if rd.layout == NativeLocalLayout::Legacy {
+            // Legacy C++ aligns the edit-box list after its preceding POD.
+            rd.skip(2)?;
+            Self::read_cpp_nullable_extend_items(rd, 1, Self::read_cpp_editbox)?
+        } else {
+            rd.fixed_items(|rd| Self::read_cpp_editbox(rd))?
+        };
         if !editboxes.is_empty() {
             let screen_w = self.ctx.screen_w as i32;
             let screen_h = self.ctx.screen_h as i32;
@@ -12268,6 +12509,7 @@ impl<'a> SceneVm<'a> {
                 String::new()
             };
             self.read_cpp_local_data_pod(&mut rd, has_font)?;
+            rd.skip(rd.local_pod_padding)?;
         }
 
         let int_cnt = rd.i32()?.max(0) as usize;
@@ -12690,6 +12932,10 @@ impl<'a> SceneVm<'a> {
         // Rust's sprite, image, movie, weather and mesh handles are not stored in
         // the save stream, so rebuild them recursively before resuming the script.
         self.restore_runtime_bindings_after_load();
+        // Title scenes can disable Syscom features while presenting their own
+        // menu. A local save does not include those global flags, so restore the
+        // normal in-game menu defaults before resuming the loaded scene.
+        crate::runtime::forms::syscom::initialize_syscom_flags(&mut self.ctx);
         self.ctx.mark_runtime_load_completed();
         Ok(())
     }
@@ -14230,6 +14476,25 @@ mod command_dispatch_tests {
         let chunk = Box::leak(empty_scene_chunk().into_boxed_slice());
         let stream = SceneStream::new(chunk).expect("empty scene stream");
         SceneVm::new(stream, CommandContext::new(PathBuf::from(".")))
+    }
+
+    #[test]
+    fn syscom_flags_are_reinitialized_for_loaded_gameplay() {
+        let mut vm = test_vm();
+        vm.ctx.globals.syscom.save_feature.enable = false;
+        vm.ctx.globals.syscom.save_feature.exist = false;
+        vm.ctx.globals.syscom.load_feature.enable = false;
+        vm.ctx.globals.syscom.load_feature.exist = false;
+        vm.ctx.globals.syscom.msg_back.enable = false;
+        vm.ctx.globals.syscom.read_skip.onoff = true;
+
+        crate::runtime::forms::syscom::initialize_syscom_flags(&mut vm.ctx);
+
+        let syscom = &vm.ctx.globals.syscom;
+        assert_eq!(syscom.save_feature.check_enabled(), 1);
+        assert_eq!(syscom.load_feature.check_enabled(), 1);
+        assert_eq!(syscom.msg_back.check_enabled(), 1);
+        assert!(!syscom.read_skip.onoff);
     }
 
     #[test]
@@ -15795,6 +16060,84 @@ mod command_dispatch_tests {
         assert_eq!(cell.str_list, vec!["keep".to_string()]);
     }
 }
+#[cfg(test)]
+mod frame_action_save_layout_tests {
+    use super::*;
+    use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+
+    #[test]
+    fn reads_legacy_frame_action_bool_and_null_args_list() {
+        let mut writer = OriginalStreamWriter::new();
+        writer.push_i32(-1);
+        writer.push_bool(true);
+        writer.push_padding(3);
+        writer.push_str("");
+        writer.push_str("");
+        writer.push_i32(-1);
+        writer.push_padding(8);
+        writer.push_padding(20);
+
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        reader.layout = NativeLocalLayout::Legacy;
+        let action = SceneVm::read_cpp_frame_action(&mut reader).unwrap();
+
+        assert_eq!(action.end_time, -1);
+        assert!(action.real_time_flag);
+        assert!(action.args.is_empty());
+        assert!(reader.remaining().is_empty());
+    }
+
+    #[test]
+    fn reads_legacy_button_select_with_null_choices() {
+        let mut writer = OriginalStreamWriter::new();
+        writer.push_i32(-1);
+        for index in 0..28 {
+            if index != 19 {
+                writer.push_i32(0);
+            }
+        }
+        for _ in 0..6 {
+            writer.push_bool(false);
+        }
+        writer.push_i32(-1);
+        writer.push_i32(-1);
+        writer.push_i32(-1);
+        writer.push_padding(8);
+
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        reader.layout = NativeLocalLayout::Legacy;
+        let selection = SceneVm::read_early_btn_select(&mut reader).unwrap();
+
+        assert_eq!(selection.template_no, -1);
+        assert!(selection.choices.is_empty());
+        assert!(reader.remaining().is_empty());
+    }
+
+    #[test]
+    fn reads_legacy_screen_with_null_effect_and_quake_lists() {
+        let mut writer = OriginalStreamWriter::new();
+        writer.push_i32(-1);
+        writer.push_padding(8);
+        for _ in 0..4 {
+            writer.push_i32(0);
+        }
+        writer.push_i32(-1);
+        writer.push_padding(8);
+
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        reader.layout = NativeLocalLayout::Legacy;
+        let screen = SceneVm::read_cpp_screen(&mut reader).unwrap();
+
+        assert!(screen.effect_list.is_empty());
+        assert!(screen.quake_list.is_empty());
+        assert_eq!(screen.shake.shake_no, 0);
+        assert!(reader.remaining().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod call_frame_save_metadata_tests {
     use super::*;
