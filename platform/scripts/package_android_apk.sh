@@ -13,6 +13,12 @@ SIGLUS_RUST_LIB_NAME="${SIGLUS_RUST_LIB_NAME:-${LAUNCHER_CARGO_PKG}}"
 SIGLUS_SO_NAME="${SIGLUS_SO_NAME:-siglus}"
 ANDROID_PLATFORM="${ANDROID_PLATFORM:-28}"
 VARIANT="${VARIANT:-debug}"
+# Cargo profile for the native libraries, independent of the APK variant.
+# Movie decoding converts every frame on the CPU, and an unoptimized (debug)
+# build cannot keep up on a phone, so the picture freezes on its first frame
+# while audio plays. Native is therefore release by default even when the APK
+# is packaged as debug (which keeps the debug signing that `adb install` needs).
+NATIVE_PROFILE="${NATIVE_PROFILE:-release}"
 ABIS="${ABIS:-arm64-v8a x86_64}"
 
 command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found in PATH" >&2; exit 1; }
@@ -70,7 +76,7 @@ rm -rf "${JNI_LIBS_DIR}"
 mkdir -p "${JNI_LIBS_DIR}"
 
 CARGO_PROFILE_ARGS=()
-if [[ "${VARIANT}" == "release" ]]; then
+if [[ "${NATIVE_PROFILE}" == "release" ]]; then
   CARGO_PROFILE_ARGS+=(--release)
 fi
 

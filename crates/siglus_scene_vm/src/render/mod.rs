@@ -3359,6 +3359,12 @@ impl Renderer {
             return Ok(());
         }
         upload_texture_pixels(&self.queue, &tex._tex, img);
+        // On Android's tiled GPU the whole chain costs about as many render
+        // passes as the frame budget allows (a 1080p movie is ten levels),
+        // while movies present at close to native scale where level 0
+        // dominates: regenerate at texture creation, then only at the
+        // desktop pace.
+        #[cfg(not(target_os = "android"))]
         if let Some(mipmaps) = self.mipmap_generator.generate(&self.device, &tex._tex) {
             // D3D9 AUTOGENMIPMAP makes regenerated levels available after a
             // level-0 update. Submit this texture's chain immediately so the

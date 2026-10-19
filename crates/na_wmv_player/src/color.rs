@@ -115,17 +115,86 @@ pub fn yuv420p_to_rgba(frame: &YuvFrame) -> Vec<u8> {
 
 /// Convert to a bounded output size directly from YUV, without a full-size
 /// RGBA allocation. Sampling uses the nearest source pixel.
+///
+/// Movie frames are converted at display rate; on a phone CPU the
+/// conversion of a viewer-sized frame competes with the serial bitstream
+/// decode for the frame budget, so large outputs convert in row bands on
+/// a few threads.
 pub fn yuv420p_to_rgba_scaled(frame: &YuvFrame, output_width: u32, output_height: u32) -> Vec<u8> {
-    let width = frame.width as usize;
-    let height = frame.height as usize;
     let output_width = output_width as usize;
     let output_height = output_height as usize;
-    let chroma_width = width / 2;
-    let matrix = VideoTransferMatrix::for_unspecified_source(frame.height);
     let mut rgba = vec![0u8; output_width.saturating_mul(output_height).saturating_mul(4)];
+    let matrix = VideoTransferMatrix::for_unspecified_source(frame.height);
 
-    for out_y in 0..output_height {
+    let bands = convert_row_bands(output_width, output_height);
+    if bands.len() == 1 {
+        convert_rows(
+            frame,
+            0..output_height,
+            output_height,
+            output_width,
+            matrix,
+            &mut rgba,
+        );
+        return rgba;
+    }
+    std::thread::scope(|scope| {
+        let mut rest: &mut [u8] = &mut rgba;
+        for (start, end) in bands {
+            let (head, tail) = rest.split_at_mut((end - start) * output_width * 4);
+            scope.spawn(move || {
+                convert_rows(frame, start..end, output_height, output_width, matrix, head)
+            });
+            rest = tail;
+        }
+    });
+    rgba
+}
+
+/// Row bands for the parallel conversion: at most four threads, and only
+/// when the frame is big enough that spawning them costs less than the
+/// pixels they convert.
+fn convert_row_bands(output_width: usize, output_height: usize) -> Vec<(usize, usize)> {
+    const MIN_PIXELS: usize = 640 * 480;
+    const MIN_ROWS_PER_BAND: usize = 32;
+    const MAX_BANDS: usize = 4;
+    if output_width.saturating_mul(output_height) < MIN_PIXELS || output_height == 0 {
+        return vec![(0, output_height)];
+    }
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_BANDS);
+    let bands = parallelism.min(output_height / MIN_ROWS_PER_BAND).max(1);
+    if bands == 1 {
+        return vec![(0, output_height)];
+    }
+    let per = output_height.div_ceil(bands);
+    (0..bands)
+        .map(|band| {
+            let start = band * per;
+            (start, (start + per).min(output_height))
+        })
+        .collect()
+}
+
+/// Converts output `rows` of the frame into `rgba` (exactly
+/// `rows.len() * output_width * 4` bytes, addressed from its start).
+fn convert_rows(
+    frame: &YuvFrame,
+    rows: std::ops::Range<usize>,
+    output_height: usize,
+    output_width: usize,
+    matrix: VideoTransferMatrix,
+    rgba: &mut [u8],
+) {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let chroma_width = width / 2;
+    let rows_start = rows.start;
+    for out_y in rows {
         let y = out_y * height / output_height;
+        let local = (out_y - rows_start) * output_width * 4;
         for out_x in 0..output_width {
             let x = out_x * width / output_width;
             let luma = frame.y.get(y * width + x).copied().unwrap_or(16);
@@ -133,15 +202,13 @@ pub fn yuv420p_to_rgba_scaled(frame: &YuvFrame, output_width: u32, output_height
             let cb = frame.cb.get(chroma_index).copied().unwrap_or(128);
             let cr = frame.cr.get(chroma_index).copied().unwrap_or(128);
             let [r, g, b] = yuv_limited_to_rgb(luma, cb, cr, matrix);
-            let out = (out_y * output_width + out_x) * 4;
+            let out = local + out_x * 4;
             rgba[out] = r;
             rgba[out + 1] = g;
             rgba[out + 2] = b;
             rgba[out + 3] = 255;
         }
     }
-
-    rgba
 }
 
 #[cfg(test)]
@@ -166,6 +233,31 @@ mod tests {
             VideoTransferMatrix::for_unspecified_source(1080),
             VideoTransferMatrix::Bt709
         );
+    }
+
+    #[test]
+    fn scaled_conversion_row_bands_match_full_frame() {
+        let (w, h) = (1280u32, 768u32);
+        let mut frame = YuvFrame::new(w, h);
+        for (i, value) in frame.y.iter_mut().enumerate() {
+            *value = (i % 251) as u8;
+        }
+        for (i, value) in frame.cb.iter_mut().enumerate() {
+            *value = ((i * 7) % 253) as u8;
+        }
+        for (i, value) in frame.cr.iter_mut().enumerate() {
+            *value = ((i * 11) % 249) as u8;
+        }
+        let full = yuv420p_to_rgba_scaled(&frame, w, h);
+        let matrix = VideoTransferMatrix::for_unspecified_source(h);
+        let mut banded = vec![0u8; full.len()];
+        let per = (h as usize) / 3;
+        let splits = [(0, per), (per, per * 2), (per * 2, h as usize)];
+        for (start, end) in splits {
+            let rows = &mut banded[start * w as usize * 4..end * w as usize * 4];
+            convert_rows(&frame, start..end, h as usize, w as usize, matrix, rows);
+        }
+        assert_eq!(full, banded);
     }
 
     #[test]

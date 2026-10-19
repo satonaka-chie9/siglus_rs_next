@@ -48,24 +48,34 @@ const MPEG2_STREAM_DECODE_LEAD_FRAMES: usize = 1;
 // Desktop OMV queues: a few frames of lead are enough for a desktop CPU
 // (decoding a 1920x1440 frame takes a few milliseconds), and each frame is
 // 3.5 to 8.6 MiB; GameData's title plays four streams at once.
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(not(any(target_os = "horizon", target_os = "vita", target_os = "android")))]
 const OMV_STREAM_CHANNEL_CAPACITY: usize = 4;
 #[cfg(target_os = "horizon")]
 const OMV_STREAM_CHANNEL_CAPACITY: usize = 4;
+// Android decode runs 3-4x slower than the desktop figures above and the
+// scheduler parks worker threads for whole frames at a time (thermal core
+// migration, GC), so queue a third of a second ahead; phones ship with
+// enough RAM for the extra 8 MiB frames.
+#[cfg(target_os = "android")]
+const OMV_STREAM_CHANNEL_CAPACITY: usize = 6;
 #[cfg(target_os = "vita")]
 const OMV_STREAM_CHANNEL_CAPACITY: usize = 1;
 #[cfg(not(any(target_os = "horizon", target_os = "vita")))]
 const OMV_STREAM_MAX_DRAIN_EVENTS: usize = 16;
 #[cfg(any(target_os = "horizon", target_os = "vita"))]
 const OMV_STREAM_MAX_DRAIN_EVENTS: usize = 8;
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(not(any(target_os = "horizon", target_os = "vita", target_os = "android")))]
 const OMV_STREAM_FRAME_KEEP: usize = 6;
 #[cfg(target_os = "horizon")]
 const OMV_STREAM_FRAME_KEEP: usize = 6;
+#[cfg(target_os = "android")]
+const OMV_STREAM_FRAME_KEEP: usize = 8;
 #[cfg(target_os = "vita")]
 const OMV_STREAM_FRAME_KEEP: usize = 1;
-#[cfg(not(any(target_os = "vita", feature = "virtual-clock")))]
+#[cfg(not(any(target_os = "vita", target_os = "android", feature = "virtual-clock")))]
 const OMV_STREAM_DECODE_LEAD_FRAMES: usize = 2;
+#[cfg(all(target_os = "android", not(feature = "virtual-clock")))]
+const OMV_STREAM_DECODE_LEAD_FRAMES: usize = 4;
 /// Virtual-clock replays decode no frame ahead, so the frame on screen does
 /// not depend on how fast the decoder thread ran.
 #[cfg(all(not(target_os = "vita"), feature = "virtual-clock"))]
@@ -88,8 +98,10 @@ const WMV_STREAM_MAX_DRAIN_EVENTS: usize = 16;
 const WMV_STREAM_FRAME_KEEP: usize = 12;
 #[cfg(target_os = "vita")]
 const WMV_STREAM_FRAME_KEEP: usize = 2;
-#[cfg(not(target_os = "vita"))]
+#[cfg(not(any(target_os = "vita", target_os = "android")))]
 const WMV_STREAM_DECODE_LEAD_MS: usize = 750;
+#[cfg(target_os = "android")]
+const WMV_STREAM_DECODE_LEAD_MS: usize = 1100;
 #[cfg(target_os = "vita")]
 const WMV_STREAM_DECODE_LEAD_MS: usize = 150;
 
@@ -1530,7 +1542,7 @@ impl MovieManager {
             (p.movie_position_ms(), p.take_stream_error())
         };
         if let Some(err) = stream_error {
-            eprintln!("[SG_MOV] streaming audio decoder error: {err:#}");
+            log::warn!("[SG_MOV] streaming audio decoder error: {err:#}");
             if let Some(mut p) = self.playbacks.remove(&id) {
                 p.stop();
             }
@@ -2699,7 +2711,7 @@ fn stream_omv_video_worker(
             let packed = match seek_result {
                 Ok(frame) => frame,
                 Err(index_err) => {
-                    eprintln!(
+                    log::warn!(
                         "[SG_MOV] OMV indexed seek fallback path={} frame={} err={:#}",
                         path.display(),
                         target_frame,
@@ -2859,7 +2871,7 @@ fn send_omv_video_frame(
 /// One OMV frame converted for display (downscaled on consoles, see
 /// `movie_output_dimensions`).
 fn omv_rgba_frame(
-    planes: &impl OmvPlanes,
+    planes: &(impl OmvPlanes + Sync),
     vinfo: siglus_omv_decoder::VideoInfo,
     display_h: i32,
     theora_type: u32,
@@ -5381,9 +5393,8 @@ fn bilinear_omv_sample(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn convert_omv_planes_to_size(
-    planes: &impl OmvPlanes,
+    planes: &(impl OmvPlanes + Sync),
     frame_width: i32,
     frame_height: i32,
     fmt: i32,
@@ -5411,9 +5422,14 @@ fn convert_omv_planes_to_size(
 
 /// `convert_omv_planes_to_size` into `rgba` (reused: every pixel is
 /// written, so a buffer of the right size is not cleared first).
+///
+/// The Theora bitstream decodes serially, so the per-frame plane
+/// conversion is the part of movie decoding a phone can spread over
+/// cores. Viewer-sized frames convert in row bands on a few threads;
+/// smaller ones stay on the stream worker.
 #[allow(clippy::too_many_arguments)]
-fn convert_omv_planes_into(
-    planes: &impl OmvPlanes,
+fn convert_omv_planes_into<P: OmvPlanes + Sync>(
+    planes: &P,
     frame_width: i32,
     frame_height: i32,
     fmt: i32,
@@ -5424,145 +5440,248 @@ fn convert_omv_planes_into(
     output_height: usize,
     rgba: &mut Vec<u8>,
 ) {
-    let sw = frame_width.max(1) as usize;
-    let sh = frame_height.max(1) as usize;
-    let dw = display_width.max(1) as usize;
-    let dh = display_height.max(1) as usize;
-    let (uv_w, uv_h) = yuv_plane_size(frame_width, frame_height, fmt);
+    rgba.resize(
+        output_width.saturating_mul(output_height).saturating_mul(4),
+        0,
+    );
+    let plan = OmvConvertPlan::new(
+        frame_width,
+        frame_height,
+        fmt,
+        display_width,
+        display_height,
+        theora_type,
+        output_width,
+        output_height,
+    );
 
-    rgba.resize(output_width.saturating_mul(output_height).saturating_mul(4), 0);
-    // Source column of each output column, and how much of a row they
-    // span: rows are then read as slices (per-pixel sampling with a division
-    // and bounds checks took longer than decoding a 1080p frame).
-    let source_x: Vec<usize> = (0..output_width)
-        .map(|out_x| out_x * dw / output_width)
-        .collect();
-    let row_len = source_x.last().map_or(0, |&x| x + 1);
+    let row_bytes = plan.output_width * 4;
+    let bands = convert_row_bands(plan.output_width, plan.output_height);
+    if bands.len() == 1 {
+        plan.run(planes, 0..plan.output_height, rgba);
+        return;
+    }
+    std::thread::scope(|scope| {
+        let plan = &plan;
+        let mut rest: &mut [u8] = rgba.as_mut_slice();
+        for (start, end) in bands {
+            let (head, tail) = rest.split_at_mut((end - start) * row_bytes);
+            scope.spawn(move || plan.run(planes, start..end, head));
+            rest = tail;
+        }
+    });
+}
 
-    match (theora_type, fmt) {
-        (siglus_assets::omv::OMV_THEORA_TYPE_RGB, _) => {
-            for out_y in 0..output_height {
-                let y = out_y * dh / output_height;
-                if let (Some(b_row), Some(g_row), Some(r_row)) = (
-                    planes.row(0, y, row_len),
-                    planes.row(1, y, row_len),
-                    planes.row(2, y, row_len),
-                ) {
-                    let out_row =
-                        &mut rgba[out_y * output_width * 4..(out_y + 1) * output_width * 4];
-                    for (px, &x) in out_row.chunks_exact_mut(4).zip(&source_x) {
-                        px[0] = r_row[x];
-                        px[1] = g_row[x];
-                        px[2] = b_row[x];
-                        px[3] = 0xff;
-                    }
-                    continue;
-                }
-                for out_x in 0..output_width {
-                    let x = out_x * dw / output_width;
-                    let b = planes.sample(0, x, y, 0);
-                    let g = planes.sample(1, x, y, 0);
-                    let r = planes.sample(2, x, y, 0);
-                    let out = (out_y * output_width + out_x) * 4;
-                    rgba[out] = r;
-                    rgba[out + 1] = g;
-                    rgba[out + 2] = b;
-                    rgba[out + 3] = 0xff;
-                }
-            }
-        }
-        (siglus_assets::omv::OMV_THEORA_TYPE_RGBA, _) => {
-            // Original layout: visible B/G/R occupy the first `dh` rows of
-            // the three 4:4:4 planes. Alpha follows below that visible region:
-            // top third in Y, middle third in U, bottom third in V.
-            let alpha_h = dh.div_ceil(3);
-            let alpha_h_2 = alpha_h * 2;
-            for out_y in 0..output_height {
-                let y = out_y * dh / output_height;
-                let (a_pli, local_y) = if y < alpha_h {
-                    (0, y)
-                } else if y < alpha_h_2 {
-                    (1, y - alpha_h)
-                } else {
-                    (2, y - alpha_h_2)
-                };
-                let alpha_y = dh.saturating_add(local_y);
-                if let (Some(b_row), Some(g_row), Some(r_row), Some(a_row)) = (
-                    planes.row(0, y, row_len),
-                    planes.row(1, y, row_len),
-                    planes.row(2, y, row_len),
-                    planes.row(a_pli, alpha_y, row_len),
-                ) {
-                    let out_row =
-                        &mut rgba[out_y * output_width * 4..(out_y + 1) * output_width * 4];
-                    for (px, &x) in out_row.chunks_exact_mut(4).zip(&source_x) {
-                        px[0] = r_row[x];
-                        px[1] = g_row[x];
-                        px[2] = b_row[x];
-                        px[3] = a_row[x];
-                    }
-                    continue;
-                }
-                for out_x in 0..output_width {
-                    let x = out_x * dw / output_width;
-                    let b = planes.sample(0, x, y, 0);
-                    let g = planes.sample(1, x, y, 0);
-                    let r = planes.sample(2, x, y, 0);
-                    let a = planes.sample(a_pli, x, alpha_y, 0xff);
-                    let out = (out_y * output_width + out_x) * 4;
-                    rgba[out] = r;
-                    rgba[out + 1] = g;
-                    rgba[out + 2] = b;
-                    rgba[out + 3] = a;
-                }
-            }
-        }
-        (_, siglus_omv_decoder::TH_PF_444) => {
-            // This is the exact tona3 YUV path: all three source planes are
-            // sampled at the same x/y and the float result is truncated by the
-            // C++ `(int)` cast before clamping.
-            for out_y in 0..output_height {
-                let y = out_y * dh / output_height;
-                for out_x in 0..output_width {
-                    let x = out_x * dw / output_width;
-                    let yv = planes.sample(0, x, y, 0) as f32;
-                    let u = planes.sample(1, x, y, 128) as f32 - 128.0;
-                    let v = planes.sample(2, x, y, 128) as f32 - 128.0;
-                    let out = (out_y * output_width + out_x) * 4;
-                    rgba[out] = clamp_f(yv + 1.40200 * v);
-                    rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
-                    rgba[out + 2] = clamp_f(yv + 1.77200 * u);
-                    rgba[out + 3] = 0xff;
-                }
-            }
-        }
-        _ => {
-            // Siglus-authored RGB/RGBA/YUV OMVs are 4:4:4 in the original
-            // decoder path. Retain the existing 4:2:0/4:2:2 compatibility
-            // fallback for nonstandard files, but base it on the full coded
-            // frame rather than the Theora picture rectangle.
-            let chroma_x: Vec<_> = (0..dw)
+/// Row bands for the parallel plane conversion: at most four threads
+/// (the game, audio and other movie workers need cores too), and only
+/// when the frame is big enough that spawning threads costs less than
+/// the pixels they convert.
+fn convert_row_bands(output_width: usize, output_height: usize) -> Vec<(usize, usize)> {
+    const MIN_PIXELS: usize = 640 * 480;
+    const MIN_ROWS_PER_BAND: usize = 32;
+    const MAX_BANDS: usize = 4;
+    if output_width.saturating_mul(output_height) < MIN_PIXELS || output_height == 0 {
+        return vec![(0, output_height)];
+    }
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_BANDS);
+    let bands = parallelism.min(output_height / MIN_ROWS_PER_BAND).max(1);
+    if bands == 1 {
+        return vec![(0, output_height)];
+    }
+    let per = output_height.div_ceil(bands);
+    (0..bands)
+        .map(|band| {
+            let start = band * per;
+            (start, (start + per).min(output_height))
+        })
+        .collect()
+}
+
+/// Per-frame geometry shared by every row band of one conversion.
+struct OmvConvertPlan {
+    dw: usize,
+    dh: usize,
+    fmt: i32,
+    theora_type: u32,
+    output_width: usize,
+    output_height: usize,
+    /// Source column of each output column: rows are then read as slices
+    /// (per-pixel sampling with a division and bounds checks took longer
+    /// than decoding a 1080p frame).
+    source_x: Vec<usize>,
+    row_len: usize,
+    chroma_x: Vec<(usize, usize, u32)>,
+    chroma_y: Vec<(usize, usize, u32)>,
+}
+
+impl OmvConvertPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        frame_width: i32,
+        frame_height: i32,
+        fmt: i32,
+        display_width: i32,
+        display_height: i32,
+        theora_type: u32,
+        output_width: usize,
+        output_height: usize,
+    ) -> Self {
+        let sw = frame_width.max(1) as usize;
+        let sh = frame_height.max(1) as usize;
+        let (uv_w, uv_h) = yuv_plane_size(frame_width, frame_height, fmt);
+        let source_x: Vec<usize> = (0..output_width)
+            .map(|out_x| out_x * display_width.max(1) as usize / output_width)
+            .collect();
+        let row_len = source_x.last().map_or(0, |&x| x + 1);
+        Self {
+            dw: display_width.max(1) as usize,
+            dh: display_height.max(1) as usize,
+            fmt,
+            theora_type,
+            output_width,
+            output_height,
+            source_x,
+            row_len,
+            chroma_x: (0..display_width.max(1) as usize)
                 .map(|x| centred_resample_coordinate(x, uv_w, sw))
-                .collect();
-            let chroma_y: Vec<_> = (0..dh)
+                .collect(),
+            chroma_y: (0..display_height.max(1) as usize)
                 .map(|y| centred_resample_coordinate(y, uv_h, sh))
-                .collect();
+                .collect(),
+        }
+    }
 
-            for out_y in 0..output_height {
-                let y = out_y * dh / output_height;
-                let y_coord = chroma_y[y];
-                for out_x in 0..output_width {
-                    let x = out_x * dw / output_width;
-                    let yv = planes.sample(0, x, y, 0) as f32;
-                    let x_coord = chroma_x[x];
-                    let u = bilinear_omv_sample(planes, 1, x_coord, y_coord, 128) as f32 - 128.0;
-                    let v = bilinear_omv_sample(planes, 2, x_coord, y_coord, 128) as f32 - 128.0;
+    /// Converts output `rows` of the frame into `rgba` (exactly
+    /// `rows.len() * output_width * 4 bytes`, addressed from its start).
+    fn run(&self, planes: &impl OmvPlanes, rows: std::ops::Range<usize>, rgba: &mut [u8]) {
+        let ow = self.output_width;
+        let row_bytes = ow * 4;
+        let rows_start = rows.start;
+        match (self.theora_type, self.fmt) {
+            (siglus_assets::omv::OMV_THEORA_TYPE_RGB, _) => {
+                for out_y in rows {
+                    let y = out_y * self.dh / self.output_height;
+                    let local = (out_y - rows_start) * row_bytes;
+                    if let (Some(b_row), Some(g_row), Some(r_row)) = (
+                        planes.row(0, y, self.row_len),
+                        planes.row(1, y, self.row_len),
+                        planes.row(2, y, self.row_len),
+                    ) {
+                        let out_row = &mut rgba[local..local + row_bytes];
+                        for (px, &x) in out_row.chunks_exact_mut(4).zip(&self.source_x) {
+                            px[0] = r_row[x];
+                            px[1] = g_row[x];
+                            px[2] = b_row[x];
+                            px[3] = 0xff;
+                        }
+                        continue;
+                    }
+                    for out_x in 0..ow {
+                        let x = out_x * self.dw / ow;
+                        let b = planes.sample(0, x, y, 0);
+                        let g = planes.sample(1, x, y, 0);
+                        let r = planes.sample(2, x, y, 0);
+                        let out = local + out_x * 4;
+                        rgba[out] = r;
+                        rgba[out + 1] = g;
+                        rgba[out + 2] = b;
+                        rgba[out + 3] = 0xff;
+                    }
+                }
+            }
+            (siglus_assets::omv::OMV_THEORA_TYPE_RGBA, _) => {
+                // Original layout: visible B/G/R occupy the first `dh` rows of
+                // the three 4:4:4 planes. Alpha follows below that visible region:
+                // top third in Y, middle third in U, bottom third in V.
+                let alpha_h = self.dh.div_ceil(3);
+                let alpha_h_2 = alpha_h * 2;
+                for out_y in rows {
+                    let y = out_y * self.dh / self.output_height;
+                    let (a_pli, local_y) = if y < alpha_h {
+                        (0, y)
+                    } else if y < alpha_h_2 {
+                        (1, y - alpha_h)
+                    } else {
+                        (2, y - alpha_h_2)
+                    };
+                    let alpha_y = self.dh.saturating_add(local_y);
+                    let local = (out_y - rows_start) * row_bytes;
+                    if let (Some(b_row), Some(g_row), Some(r_row), Some(a_row)) = (
+                        planes.row(0, y, self.row_len),
+                        planes.row(1, y, self.row_len),
+                        planes.row(2, y, self.row_len),
+                        planes.row(a_pli, alpha_y, self.row_len),
+                    ) {
+                        let out_row = &mut rgba[local..local + row_bytes];
+                        for (px, &x) in out_row.chunks_exact_mut(4).zip(&self.source_x) {
+                            px[0] = r_row[x];
+                            px[1] = g_row[x];
+                            px[2] = b_row[x];
+                            px[3] = a_row[x];
+                        }
+                        continue;
+                    }
+                    for out_x in 0..ow {
+                        let x = out_x * self.dw / ow;
+                        let b = planes.sample(0, x, y, 0);
+                        let g = planes.sample(1, x, y, 0);
+                        let r = planes.sample(2, x, y, 0);
+                        let a = planes.sample(a_pli, x, alpha_y, 0xff);
+                        let out = local + out_x * 4;
+                        rgba[out] = r;
+                        rgba[out + 1] = g;
+                        rgba[out + 2] = b;
+                        rgba[out + 3] = a;
+                    }
+                }
+            }
+            (_, siglus_omv_decoder::TH_PF_444) => {
+                // This is the exact tona3 YUV path: all three source planes are
+                // sampled at the same x/y and the float result is truncated by the
+                // C++ `(int)` cast before clamping.
+                for out_y in rows {
+                    let y = out_y * self.dh / self.output_height;
+                    let local = (out_y - rows_start) * row_bytes;
+                    for out_x in 0..ow {
+                        let x = out_x * self.dw / ow;
+                        let yv = planes.sample(0, x, y, 0) as f32;
+                        let u = planes.sample(1, x, y, 128) as f32 - 128.0;
+                        let v = planes.sample(2, x, y, 128) as f32 - 128.0;
+                        let out = local + out_x * 4;
+                        rgba[out] = clamp_f(yv + 1.40200 * v);
+                        rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
+                        rgba[out + 2] = clamp_f(yv + 1.77200 * u);
+                        rgba[out + 3] = 0xff;
+                    }
+                }
+            }
+            _ => {
+                // Siglus-authored RGB/RGBA/YUV OMVs are 4:4:4 in the original
+                // decoder path. Retain the existing 4:2:0/4:2:2 compatibility
+                // fallback for nonstandard files, but base it on the full coded
+                // frame rather than the Theora picture rectangle.
+                for out_y in rows {
+                    let y = out_y * self.dh / self.output_height;
+                    let y_coord = self.chroma_y[y];
+                    let local = (out_y - rows_start) * row_bytes;
+                    for out_x in 0..ow {
+                        let x = out_x * self.dw / ow;
+                        let yv = planes.sample(0, x, y, 0) as f32;
+                        let x_coord = self.chroma_x[x];
+                        let u =
+                            bilinear_omv_sample(planes, 1, x_coord, y_coord, 128) as f32 - 128.0;
+                        let v =
+                            bilinear_omv_sample(planes, 2, x_coord, y_coord, 128) as f32 - 128.0;
 
-                    let out = (out_y * output_width + out_x) * 4;
-                    rgba[out] = clamp_f(yv + 1.40200 * v);
-                    rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
-                    rgba[out + 2] = clamp_f(yv + 1.77200 * u);
-                    rgba[out + 3] = 0xff;
+                        let out = local + out_x * 4;
+                        rgba[out] = clamp_f(yv + 1.40200 * v);
+                        rgba[out + 1] = clamp_f(yv - 0.34414 * u - 0.71414 * v);
+                        rgba[out + 2] = clamp_f(yv + 1.77200 * u);
+                        rgba[out + 3] = 0xff;
+                    }
                 }
             }
         }
@@ -5719,19 +5838,72 @@ mod omv_conversion_parity_tests {
         );
     }
 
+    /// The parallel row bands of the per-frame conversion produce the same
+    /// pixels as one pass over the whole frame.
+    #[test]
+    fn omv_conversion_row_bands_match_full_frame() {
+        use super::{OmvConvertPlan, PackedOmvPlanes, convert_omv_planes_to_size};
+        let (w, h) = (1280usize, 768usize);
+        let plane_len = w * h;
+        let mut data = vec![0u8; plane_len * 3];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = ((i * 37 + i / 13) % 251) as u8;
+        }
+        let planes = PackedOmvPlanes {
+            data: &data,
+            offsets: [0, plane_len, plane_len * 2],
+            widths: [w, w, w],
+        };
+        let full = convert_omv_planes_to_size(
+            &planes,
+            w as i32,
+            h as i32,
+            siglus_omv_decoder::TH_PF_444,
+            w as i32,
+            h as i32,
+            siglus_assets::omv::OMV_THEORA_TYPE_RGBA,
+            w,
+            h,
+        );
+        let plan = OmvConvertPlan::new(
+            w as i32,
+            h as i32,
+            siglus_omv_decoder::TH_PF_444,
+            w as i32,
+            h as i32,
+            siglus_assets::omv::OMV_THEORA_TYPE_RGBA,
+            w,
+            h,
+        );
+        let mut banded = vec![0u8; full.len()];
+        let per = h / 4;
+        for band in 0..4 {
+            let start = band * per;
+            let end = if band == 3 { h } else { start + per };
+            let rows = &mut banded[start * w * 4..end * w * 4];
+            plan.run(&planes, start..end, rows);
+        }
+        assert_eq!(full, banded);
+    }
+
     /// Converting from the decoder's planes gives the same pixels as the
     /// repacked copy, full size and downscaled (real OMVs, when present).
+    /// `SIGLUS_OMV_EQUIV_FILES` (':'-separated) adds real files on any
+    /// machine, e.g. to check the parallel row bands against shipped movies.
     #[test]
     fn decoder_planes_convert_like_packed_planes() {
         use super::{DecoderOmvPlanes, convert_omv_frame_to_size, convert_omv_planes_to_size};
-        let files = [
-            "/Users/xmoe/Documents/GameData/mov/ef_wind_dust01.omv",
-            "/Users/xmoe/Documents/GameData/mov/ef_wind04.omv",
-            "/Users/xmoe/Documents/GameData/mov/ef_fog01.omv",
-            "/Users/xmoe/Documents/RewriteHF/mov/ny_hf_waterscreen.omv",
+        let mut files: Vec<String> = vec![
+            "/Users/xmoe/Documents/GameData/mov/ef_wind_dust01.omv".into(),
+            "/Users/xmoe/Documents/GameData/mov/ef_wind04.omv".into(),
+            "/Users/xmoe/Documents/GameData/mov/ef_fog01.omv".into(),
+            "/Users/xmoe/Documents/RewriteHF/mov/ny_hf_waterscreen.omv".into(),
         ];
+        if let Ok(extra) = std::env::var("SIGLUS_OMV_EQUIV_FILES") {
+            files.extend(extra.split(':').map(|file| file.to_string()));
+        }
         for file in files {
-            let path = std::path::Path::new(file);
+            let path = std::path::Path::new(file.as_str());
             if !path.is_file() {
                 continue;
             }

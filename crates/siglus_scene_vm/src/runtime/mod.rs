@@ -12351,9 +12351,12 @@ fn sync_movie_object_recursive(
                     return;
                 }
                 Err(err) => {
-                    eprintln!(
+                    log::warn!(
                         "[SG_MOVIE] object movie error stage={} obj={} file={}: {:#}",
-                        stage_idx, obj_idx, file, err
+                        stage_idx,
+                        obj_idx,
+                        file,
+                        err
                     );
                     obj.movie.playing = false;
                     for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
