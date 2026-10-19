@@ -31,6 +31,8 @@ using step_fn_t = int32_t (*)(void* handle, uint32_t dt_ms);
 using resize_fn_t = void (*)(void* handle, uint32_t w_px, uint32_t h_px);
 using set_surface_fn_t = int32_t (*)(void* handle, void* native_window_ptr, uint32_t w_px, uint32_t h_px);
 using touch_fn_t = void (*)(void* handle, int32_t phase, double x_px, double y_px);
+using right_click_fn_t = void (*)(void* handle, double x_px, double y_px);
+using wheel_fn_t = void (*)(void* handle, int32_t delta_y);
 using key_fn_t = void (*)(void* handle, int32_t key_code);
 using destroy_fn_t = void (*)(void* handle);
 using init_context_fn_t = void (*)(void* java_vm_ptr, void* app_context_global_ref);
@@ -45,6 +47,8 @@ struct Api {
     resize_fn_t resize = nullptr;
     set_surface_fn_t set_surface = nullptr;
     touch_fn_t touch = nullptr;
+    right_click_fn_t right_click = nullptr;
+    wheel_fn_t wheel = nullptr;
     key_fn_t key_down = nullptr;
     key_fn_t key_up = nullptr;
     destroy_fn_t destroy = nullptr;
@@ -92,6 +96,8 @@ static void load_api_or_log() {
         g_api.resize = reinterpret_cast<resize_fn_t>(load_symbol("siglus_android_resize"));
         g_api.set_surface = reinterpret_cast<set_surface_fn_t>(load_symbol("siglus_android_set_surface"));
         g_api.touch = reinterpret_cast<touch_fn_t>(load_symbol("siglus_android_touch"));
+        g_api.right_click = reinterpret_cast<right_click_fn_t>(load_symbol("siglus_android_right_click"));
+        g_api.wheel = reinterpret_cast<wheel_fn_t>(load_symbol("siglus_android_wheel"));
         g_api.key_down = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_down"));
         g_api.key_up = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_up"));
         g_api.destroy = reinterpret_cast<destroy_fn_t>(load_symbol("siglus_android_destroy"));
@@ -111,6 +117,9 @@ static void load_api_or_log() {
         }
         if (!g_api.set_messagebox_callback || !g_api.submit_messagebox_result) {
             LOGW("native messagebox callback symbols are missing");
+        }
+        if (!g_api.right_click || !g_api.wheel) {
+            LOGW("siglus_android_right_click / siglus_android_wheel are missing; multi-touch gestures disabled");
         }
     });
 }
@@ -440,6 +449,25 @@ Java_com_chino_siglus_NativeSiglus_touch(JNIEnv*, jclass, jlong handle, jint pha
     }
     g_api.touch(reinterpret_cast<void*>(handle), static_cast<int32_t>(phase),
                 static_cast<double>(x_px), static_cast<double>(y_px));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_rightClick(JNIEnv*, jclass, jlong handle, jdouble x_px, jdouble y_px) {
+    load_api_or_log();
+    if (!g_api.right_click || handle == 0) {
+        return;
+    }
+    g_api.right_click(reinterpret_cast<void*>(handle),
+                      static_cast<double>(x_px), static_cast<double>(y_px));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_wheel(JNIEnv*, jclass, jlong handle, jint delta_y) {
+    load_api_or_log();
+    if (!g_api.wheel || handle == 0) {
+        return;
+    }
+    g_api.wheel(reinterpret_cast<void*>(handle), static_cast<int32_t>(delta_y));
 }
 
 extern "C" JNIEXPORT void JNICALL

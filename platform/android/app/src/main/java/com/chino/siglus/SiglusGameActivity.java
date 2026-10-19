@@ -1,6 +1,8 @@
 package com.chino.siglus;
 
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Choreographer;
@@ -34,6 +36,10 @@ import java.nio.charset.StandardCharsets;
  * - Java owns the main loop (Choreographer)
  * - Java owns the Surface lifecycle (SurfaceView)
  * - Rust is stepped via siglus_android_* exported symbols
+ *
+ * Touch: one-finger tap/drag = mouse pointer + left click, two-finger tap =
+ * right click (menu / cancel), two-finger vertical swipe = mouse wheel.
+ * Same gesture convention as {@link FramebufferGameActivity}.
  */
 public final class SiglusGameActivity extends AppCompatActivity
         implements SurfaceHolder.Callback, Choreographer.FrameCallback, View.OnTouchListener {
@@ -302,35 +308,159 @@ public final class SiglusGameActivity extends AppCompatActivity
 
     // ---- Touch ----
 
+    /**
+     * A resting press commits after this timeout, which is also the window in
+     * which a second finger turns the gesture into two-finger input. A press
+     * that moves further than {@link #LEFT_PRESS_SLOP_DP} commits immediately so
+     * drags never lose their start, and a tap that is still resting when the
+     * finger lifts commits as one atomic down+up pair. The engine consumes a
+     * left press that is held across a VM pump without registering the later
+     * release as a click, so a quick tap must never deliver its press and
+     * release in separate pump intervals.
+     */
+    private static final long LEFT_PRESS_DELAY_MS = 90;
+    /** Movement (dp) that proves the gesture is a single-finger drag. */
+    private static final float LEFT_PRESS_SLOP_DP = 16f;
+    /** Vertical two-finger travel that makes one mouse-wheel notch. */
+    private static final float WHEEL_STEP_PX = 48f;
+    /** One wheel notch in VM delta units (matches the desktop LineDelta*120 mapping). */
+    private static final int WHEEL_NOTCH = 120;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean multiTouch;
+    private boolean leftDown;
+    private boolean leftPressPending;
+    private float downX;
+    private float downY;
+    private float touchSlopPx = 16f;
+    private double lastTouchX;
+    private double lastTouchY;
+    private float wheelAnchorY;
+    private float wheelAccum;
+    private boolean wheelUsed;
+
+    private final Runnable delayedLeftPress = this::commitLeftPress;
+
+    private void commitLeftPress() {
+        if (!leftPressPending || handle == 0) {
+            return;
+        }
+        leftPressPending = false;
+        leftDown = true;
+        NativeSiglus.touch(handle, 0, lastTouchX, lastTouchY);
+    }
+
     @Override
     public boolean onTouch(View v, MotionEvent e) {
         if (handle == 0 || e == null) {
             return false;
         }
 
-        int action = e.getActionMasked();
-        int phase;
-        switch (action) {
-            case MotionEvent.ACTION_DOWN:
-                phase = 0;
-                break;
-            case MotionEvent.ACTION_MOVE:
-                phase = 1;
-                break;
-            case MotionEvent.ACTION_UP:
-                phase = 2;
-                break;
-            case MotionEvent.ACTION_CANCEL:
-                phase = 3;
-                break;
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                multiTouch = false;
+                wheelUsed = false;
+                wheelAccum = 0;
+                downX = e.getX();
+                downY = e.getY();
+                touchSlopPx = LEFT_PRESS_SLOP_DP * getResources().getDisplayMetrics().density;
+                lastTouchX = e.getX();
+                lastTouchY = e.getY();
+                // Position the pointer at once; the button state follows by slop,
+                // by timeout, or atomically at release.
+                NativeSiglus.touch(handle, 1, lastTouchX, lastTouchY);
+                leftPressPending = true;
+                handler.postDelayed(delayedLeftPress, LEFT_PRESS_DELAY_MS);
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (multiTouch) {
+                    return true;
+                }
+                // The gesture is a right click or a wheel swipe now, so release the
+                // left button that the first finger is holding.
+                multiTouch = true;
+                handler.removeCallbacks(delayedLeftPress);
+                leftPressPending = false;
+                if (leftDown) {
+                    leftDown = false;
+                    NativeSiglus.touch(handle, 2, lastTouchX, lastTouchY);
+                }
+                wheelAnchorY = averageY(e);
+                wheelAccum = 0;
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (multiTouch) {
+                    float y = averageY(e);
+                    wheelAccum += y - wheelAnchorY;
+                    wheelAnchorY = y;
+                    while (Math.abs(wheelAccum) >= WHEEL_STEP_PX) {
+                        // Swipe down = wheel up (open backlog), swipe up = advance.
+                        boolean up = wheelAccum > 0;
+                        NativeSiglus.wheel(handle, up ? WHEEL_NOTCH : -WHEEL_NOTCH);
+                        wheelAccum += up ? -WHEEL_STEP_PX : WHEEL_STEP_PX;
+                        wheelUsed = true;
+                    }
+                } else {
+                    lastTouchX = e.getX();
+                    lastTouchY = e.getY();
+                    if (leftPressPending) {
+                        double dx = e.getX() - downX;
+                        double dy = e.getY() - downY;
+                        if (dx * dx + dy * dy >= (double) touchSlopPx * touchSlopPx) {
+                            commitLeftPress();
+                        }
+                    }
+                    NativeSiglus.touch(handle, 1, lastTouchX, lastTouchY);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                handler.removeCallbacks(delayedLeftPress);
+                lastTouchX = e.getX();
+                lastTouchY = e.getY();
+                if (multiTouch) {
+                    if (!wheelUsed) {
+                        NativeSiglus.rightClick(handle, lastTouchX, lastTouchY);
+                    }
+                } else if (leftPressPending) {
+                    // Resting tap: deliver press+release together, in this same
+                    // callback, so no frame can pump between the two edges.
+                    leftPressPending = false;
+                    NativeSiglus.touch(handle, 0, lastTouchX, lastTouchY);
+                    NativeSiglus.touch(handle, 2, lastTouchX, lastTouchY);
+                } else if (leftDown) {
+                    leftDown = false;
+                    NativeSiglus.touch(handle, 2, lastTouchX, lastTouchY);
+                } else {
+                    NativeSiglus.touch(handle, 1, lastTouchX, lastTouchY);
+                }
+                multiTouch = false;
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                handler.removeCallbacks(delayedLeftPress);
+                leftPressPending = false;
+                if (leftDown) {
+                    leftDown = false;
+                    NativeSiglus.touch(handle, 3, lastTouchX, lastTouchY);
+                }
+                multiTouch = false;
+                wheelAccum = 0;
+                return true;
+            }
             default:
                 return false;
         }
+    }
 
-        double x = e.getX();
-        double y = e.getY();
-        NativeSiglus.touch(handle, phase, x, y);
-        return true;
+    private static float averageY(MotionEvent ev) {
+        float sum = 0;
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            sum += ev.getY(i);
+        }
+        return sum / Math.max(1, ev.getPointerCount());
     }
 
 

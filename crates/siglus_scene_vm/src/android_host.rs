@@ -19,6 +19,7 @@ use crate::host::{
     default_frame_interval_ms,
 };
 use crate::render::Renderer;
+use crate::runtime::input::VmMouseButton;
 
 static ANDROID_CTX_ONCE: Once = Once::new();
 
@@ -362,6 +363,54 @@ pub unsafe extern "C" fn siglus_android_touch(
         );
     }
     host.touch(phase, vm_x, vm_y);
+}
+
+/// Right-button click (down+up pair) at SurfaceView pixels, used by the
+/// Android two-finger tap gesture. The VM maps the right button to its
+/// cancel/menu behaviour, same as a desktop right click.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_right_click(handle: *mut c_void, x_px: f64, y_px: f64) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    let (vx, vy, vw, vh) = host.renderer_mut().surface_viewport();
+    let (lw, lh) = host.logical_size();
+    let vm_x = ((x_px - vx as f64) / vw.max(1) as f64 * lw as f64).clamp(0.0, lw as f64);
+    let vm_y = ((y_px - vy as f64) / vh.max(1) as f64 * lh as f64).clamp(0.0, lh as f64);
+    if sg_input_trace() {
+        log::warn!(
+            "[SG_INPUT_DEBUG] right_click px=({:.1},{:.1}) viewport=({},{} {}x{}) logical={}x{} vm=({:.1},{:.1})",
+            x_px,
+            y_px,
+            vx,
+            vy,
+            vw,
+            vh,
+            lw,
+            lh,
+            vm_x,
+            vm_y
+        );
+    }
+    host.mouse_move(vm_x, vm_y);
+    host.mouse_down(VmMouseButton::Right);
+    host.mouse_up(VmMouseButton::Right);
+}
+
+/// Mouse-wheel notch from the Android two-finger swipe gesture.
+/// Positive `delta_y` scrolls up (opens the message backlog), negative
+/// scrolls down (advances the message), matching the desktop wheel mapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_wheel(handle: *mut c_void, delta_y: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    if sg_input_trace() {
+        log::warn!("[SG_INPUT_DEBUG] wheel delta={delta_y}");
+    }
+    host.mouse_wheel(delta_y);
 }
 
 #[unsafe(no_mangle)]
