@@ -43,12 +43,17 @@ struct PumpApp {
     /// Size the window and map input in physical pixels, ignoring the
     /// display's HiDPI scale (the launcher app does this for every engine).
     physical_pixels: bool,
+    /// The size the game renders at; the window starts at it and the picture
+    /// is letterboxed when the user resizes.
+    initial_size: (u32, u32),
 }
 
 impl PumpApp {
     fn new(config: SiglusHostConfig) -> Self {
+        let initial_size = SiglusHost::resolve_initial_size(&config);
         Self {
             physical_pixels: false,
+            initial_size,
             config,
             window: None,
             window_id: None,
@@ -60,20 +65,11 @@ impl PumpApp {
         }
     }
 
-    /// The window's scale factor, or 1 in physical-pixel mode.
-    fn scale_factor(&self) -> f64 {
-        if self.physical_pixels {
-            return 1.0;
-        }
-        self.window.map_or(1.0, |w| w.scale_factor())
-    }
-
     fn ensure_created(&mut self, elwt: &dyn ActiveEventLoop) {
         if self.window.is_some() || self.init_error.is_some() {
             return;
         }
-        let width = self.config.width.unwrap_or(1280).max(1);
-        let height = self.config.height.unwrap_or(720).max(1);
+        let (width, height) = self.initial_size;
         let title = resolve_game_name_from_project_dir(&self.config.project_dir);
         let attributes = WindowAttributes::default().with_title(title);
         let attributes = if self.physical_pixels {
@@ -113,11 +109,8 @@ impl PumpApp {
             self.native_messagebox_callback,
             self.native_messagebox_user_data,
         );
-        if self.physical_pixels {
-            // The renderer starts from the window's own scale factor.
-            let size = window.surface_size();
-            host.resize(size.width.max(1), size.height.max(1), 1.0);
-        }
+        let size = window.surface_size();
+        host.resize_with_aspect_fit(size.width.max(1), size.height.max(1));
         self.window_id = Some(window.id());
         self.window = Some(window);
         self.host = Some(host);
@@ -125,7 +118,6 @@ impl PumpApp {
     }
 
     fn handle_window_event(&mut self, event: WindowEvent, elwt: &dyn ActiveEventLoop) {
-        let scale = self.scale_factor();
         let physical_pixels = self.physical_pixels;
         let Some(host) = self.host.as_mut() else {
             return;
@@ -136,8 +128,7 @@ impl PumpApp {
                 elwt.exit();
             }
             WindowEvent::SurfaceResized(size) => {
-                let sf = scale as f32;
-                host.resize(size.width.max(1), size.height.max(1), sf);
+                host.resize_with_aspect_fit(size.width.max(1), size.height.max(1));
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -185,8 +176,7 @@ impl PumpApp {
                 primary: true,
                 ..
             } => {
-                let p = position.to_logical::<f64>(scale);
-                let (x, y) = (p.x, p.y);
+                let (x, y) = surface_point_to_game(host, position);
                 host.mouse_move(x, y);
             }
             WindowEvent::PointerButton {
@@ -199,8 +189,8 @@ impl PumpApp {
                 let Some(button) = button.mouse_button() else {
                     return;
                 };
-                let point = position.to_logical::<f64>(scale);
-                host.mouse_move(point.x, point.y);
+                let (x, y) = surface_point_to_game(host, position);
+                host.mouse_move(x, y);
                 if let Some(b) = map_mouse_button(button) {
                     match (state, b) {
                         (ElementState::Pressed, VmMouseButton::Left) => {
@@ -268,23 +258,63 @@ impl ApplicationHandler for PumpApp {
     }
 }
 
+/// Where the logical game screen sits in the surface: `(x, y, x scale, y scale)`.
+fn surface_mapping(host: &mut SiglusHost) -> (f64, f64, f64, f64) {
+    let (vx, vy, vw, vh) = host.renderer_mut().surface_viewport();
+    let (gw, gh) = host.logical_size();
+    (
+        vx as f64,
+        vy as f64,
+        vw.max(1) as f64 / gw.max(1) as f64,
+        vh.max(1) as f64 / gh.max(1) as f64,
+    )
+}
+
 fn apply_ime_window_state(window: &dyn Window, host: &mut SiglusHost, physical_pixels: bool) {
-    if let Some((x, y, width, height)) = host.vm_mut().ctx.focused_editbox_ime_area() {
-        let (position, size) = if physical_pixels {
+    let (vx, vy, sx, sy) = surface_mapping(host);
+    let rect = host
+        .vm_mut()
+        .ctx
+        .focused_editbox_ime_area()
+        .map(|(x, y, width, height)| {
             (
-                winit::dpi::PhysicalPosition::new(x.max(0), y.max(0)).into(),
-                winit::dpi::PhysicalSize::new(width.max(1) as u32, height.max(1) as u32).into(),
+                vx + x as f64 * sx,
+                vy + y as f64 * sy,
+                (width.max(1) as f64 * sx).max(1.0),
+                (height.max(1) as f64 * sy).max(1.0),
             )
-        } else {
-            (
-                LogicalPosition::new(x.max(0) as f64, y.max(0) as f64).into(),
-                LogicalSize::new(width.max(1) as f64, height.max(1) as f64).into(),
-            )
-        };
-        crate::ime::enable_ime(window, position, size);
-    } else {
+        });
+    let Some((x, y, width, height)) = rect else {
         crate::ime::disable_ime(window);
-    }
+        return;
+    };
+    // The viewport is in surface pixels, which already carry the HiDPI scale
+    // unless the host asked to work in physical pixels throughout.
+    let (position, size) = if physical_pixels {
+        let (x, y) = (x.round().max(0.0), y.round().max(0.0));
+        let (width, height) = (width.round() as u32, height.round() as u32);
+        (
+            winit::dpi::PhysicalPosition::new(x, y).into(),
+            winit::dpi::PhysicalSize::new(width.max(1), height.max(1)).into(),
+        )
+    } else {
+        let scale = window.scale_factor().max(f64::EPSILON);
+        (
+            LogicalPosition::new(x / scale, y / scale).into(),
+            LogicalSize::new(width / scale, height / scale).into(),
+        )
+    };
+    crate::ime::enable_ime(window, position, size);
+}
+
+/// Map a winit cursor position (physical surface pixels) to a game coordinate,
+/// undoing the letterbox the picture is fitted into.
+fn surface_point_to_game(
+    host: &mut SiglusHost,
+    position: winit::dpi::PhysicalPosition<f64>,
+) -> (f64, f64) {
+    let (vx, vy, sx, sy) = surface_mapping(host);
+    ((position.x - vx) / sx, (position.y - vy) / sy)
 }
 
 fn current_mouse_pos(host: &mut SiglusHost) -> (f64, f64) {

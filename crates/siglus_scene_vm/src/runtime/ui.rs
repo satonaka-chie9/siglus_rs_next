@@ -954,13 +954,44 @@ impl UiRuntime {
         (x, y, width, height)
     }
 
+    /// `C_elm_mwnd::restruct_name_waku()`'s fixed-size rectangle.  Titles such
+    /// as サヤガタリ leave NAME_WINDOW_SIZE at `0, 8` and let the NAME_WAKU_NO
+    /// cut define the plate, which leaves the alignment nothing to centre on
+    /// and pushes the name out of the frame.  Fall back to the loaded plate
+    /// size the same way `derive_window_size()` does for the main window.
+    fn name_frame_rect(&self) -> (i64, i64, i64, i64) {
+        let rect = self.mwnd.window.name_window_rect;
+        if self.mwnd.window.name_extend_type == 1
+            || (self.mwnd.window.name_window_size.0 > 0 && self.mwnd.window.name_window_size.1 > 0)
+        {
+            return rect;
+        }
+        let Some((width, height)) = self
+            .mwnd
+            .waku
+            .name_bg_size
+            .or(self.mwnd.waku.name_filter_size)
+            .filter(|(width, height)| *width > 0 && *height > 0)
+        else {
+            return rect;
+        };
+        let width = width as i64;
+        let height = height as i64;
+        let left = match self.mwnd.window.name_window_align {
+            1 => -(width / 2),
+            2 => -width,
+            _ => 0,
+        };
+        (left, 0, left + width, height)
+    }
+
     fn name_layout(&self, w: u32, h: u32) -> ((i32, i32, u32, u32), (i32, i32)) {
         // C_elm_mwnd::restruct_name_waku() stores the name-frame rectangle in
         // name_window_rect.  Do not derive it again from NAME_WINDOW_SIZE: in
         // NAME_EXTEND_TYPE=1 it is rebuilt from the current name's message
         // rectangle and the *main* message margin.
         let window = self.window_rect(w, h);
-        let (left, top, right, bottom) = self.mwnd.window.name_window_rect;
+        let (left, top, right, bottom) = self.name_frame_rect();
         let width = right.saturating_sub(left).max(1) as u32;
         let height = bottom.saturating_sub(top).max(1) as u32;
         let base_x = window.x + self.mwnd.window.name_window_pos.0 as i32;
@@ -4871,5 +4902,47 @@ mod projection_dirty_tests {
         ui.apply_mwnd_projection(&projection);
         assert!(ui.mwnd.msg.text_dirty);
         assert!(ui.mwnd.name.text_dirty);
+    }
+
+    #[test]
+    fn zero_sized_name_window_centres_the_plate_on_the_loaded_waku_art() {
+        // サヤガタリ MWND.000: NAME_WINDOW_SIZE = 0, 8, NAME_WINDOW_ALIGN = 1
+        // and a 361x108 `_mw_name_filter` plate on NAME_WAKU_NO = 2.
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            window_pos: Some((0, 695)),
+            window_size: Some((1920, 435)),
+            name_window_pos: (428, 60),
+            name_window_align: 1,
+            name_window_size: (0, 8),
+            name_window_rect: (0, 0, 1, 8),
+            name_message_pos: (0, 35),
+            ..Default::default()
+        });
+        ui.set_name("サヤ".to_string());
+        ui.mwnd.waku.name_bg_image = Some(images.insert_image(crate::assets::RgbaImage {
+            width: 361,
+            height: 108,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![255; 361 * 108 * 4],
+        }));
+        ui.refresh_waku_images(&mut images, Path::new("."));
+
+        let ((frame_x, frame_y, frame_w, frame_h), (name_x, name_y)) = ui.name_layout(1920, 1080);
+        assert_eq!((frame_x, frame_y, frame_w, frame_h), (248, 755, 361, 108));
+        assert_eq!(frame_x + frame_w as i32 / 2, name_x);
+        assert_eq!(name_y, frame_y + 35);
+
+        ui.sync_layout(&mut layers, 1920, 1080);
+        let plate = layers
+            .layer(ui.mwnd.layer.unwrap())
+            .unwrap()
+            .sprite(ui.mwnd.waku.name_bg_sprite.unwrap())
+            .unwrap();
+        assert!(matches!(plate.size_mode, SpriteSizeMode::Intrinsic));
+        assert_eq!((plate.x, plate.y), (248, 755));
     }
 }

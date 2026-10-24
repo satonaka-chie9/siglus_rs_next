@@ -349,6 +349,29 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
+    /// Re-fit the surface while keeping the logical screen at the size the
+    /// project declares (`Gameexe SCREEN_SIZE`): the picture is letterboxed
+    /// instead of the logical size following the window.
+    pub fn resize_with_aspect_fit(&mut self, surface_width: u32, surface_height: u32) {
+        let (logical_w, logical_h) = self.logical_size();
+        let sw = surface_width.max(1);
+        let sh = surface_height.max(1);
+        let scale = (sw as f64 / logical_w.max(1) as f64).min(sh as f64 / logical_h.max(1) as f64);
+        let vw = ((logical_w.max(1) as f64 * scale).ceil() as u32).min(sw).max(1);
+        let vh = ((logical_h.max(1) as f64 * scale).ceil() as u32).min(sh).max(1);
+        self.resize_with_logical_viewport(
+            sw,
+            sh,
+            1.0,
+            logical_w,
+            logical_h,
+            (sw - vw) / 2,
+            (sh - vh) / 2,
+            vw,
+            vh,
+        );
+    }
+
     pub fn logical_size(&self) -> (u32, u32) {
         (self.vm.ctx.screen_w.max(1), self.vm.ctx.screen_h.max(1))
     }
@@ -586,7 +609,9 @@ impl SiglusHost {
         &mut self.vm
     }
 
-    fn resolve_initial_size(config: &SiglusHostConfig) -> (u32, u32) {
+    /// Size the VM renders at: `Gameexe SCREEN_SIZE` unless the host asked
+    /// for a specific surface. Desktop hosts size their window from this.
+    pub fn resolve_initial_size(config: &SiglusHostConfig) -> (u32, u32) {
         let cfg_size = Self::try_load_gameexe(&config.project_dir)
             .as_ref()
             .and_then(Self::gameexe_screen_size)
