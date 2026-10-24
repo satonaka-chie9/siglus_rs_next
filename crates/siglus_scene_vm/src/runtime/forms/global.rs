@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::runtime::forms::codes::int_event_op;
 use crate::runtime::globals::WipeState;
+use crate::runtime::string_semantics as tstr;
 use crate::runtime::{CommandContext, Value, constants, forms};
 
 use crate::runtime::forms::{
@@ -1920,6 +1921,76 @@ fn namae_flag_element(ctx: &CommandContext, name: &str) -> Option<Vec<i32>> {
     Some(vec![list_form, elm_array, index])
 }
 
+/// Value of a 名前フラグ slot, or `None` when `flag` is not a valid reference.
+/// An uninitialised slot reads as the empty name, like the original list.
+fn namae_flag_value(ctx: &CommandContext, flag: &str) -> Option<String> {
+    let (list_form, index) = namae_flag_target(flag)?;
+    Some(
+        ctx.globals
+            .str_lists
+            .get(&(list_form as u32))
+            .and_then(|list| list.get(index as usize))
+            .cloned()
+            .unwrap_or_default(),
+    )
+}
+
+/// Expand the 名前フラグ references embedded in a string that reaches the screen.
+///
+/// Siglus expands them automatically in messages, speaker names and choices
+/// (manual/スクリプトマニュアル/名前フラグ): `＊Ａ`/`％Ａ` insert the whole stored
+/// name, `＊ＡＡ` addresses the two-letter flags and the `＊Ａ０` suffix selects a
+/// single character. Without this the raw token is what the player reads.
+pub(crate) fn expand_namae_flags(ctx: &CommandContext, text: &str) -> String {
+    const GLOBAL_MARKER: char = '\u{FF0A}' /* ＊ */;
+    const LOCAL_MARKER: char = '\u{FF05}' /* ％ */;
+
+    if !text.contains(GLOBAL_MARKER) && !text.contains(LOCAL_MARKER) {
+        return text.to_string();
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while pos < chars.len() {
+        let marker = chars[pos];
+        if marker != GLOBAL_MARKER && marker != LOCAL_MARKER {
+            out.push(marker);
+            pos += 1;
+            continue;
+        }
+
+        let mut letters_end = pos + 1;
+        while letters_end < chars.len()
+            && letters_end - pos <= 2
+            && zenkaku_alpha_index(chars[letters_end]).is_some()
+        {
+            letters_end += 1;
+        }
+        let flag: String = chars[pos..letters_end].iter().collect();
+        let Some(value) = namae_flag_value(ctx, &flag) else {
+            out.push(marker);
+            pos += 1;
+            continue;
+        };
+
+        let mut digits_end = letters_end;
+        while digits_end < chars.len() && matches!(chars[digits_end], '\u{FF10}'..='\u{FF19}') {
+            digits_end += 1;
+        }
+        if digits_end == letters_end {
+            out.push_str(&value);
+        } else {
+            let char_no = chars[letters_end..digits_end].iter().fold(0usize, |acc, c| {
+                acc * 10 + (*c as usize - '\u{FF10}' as usize)
+            });
+            out.push_str(&tstr::utf16_slice(&value, char_no, Some(1)));
+        }
+        pos = digits_end;
+    }
+    out
+}
+
 fn dispatch_global_message_command(
     ctx: &mut CommandContext,
     form_id: u32,
@@ -2013,13 +2084,14 @@ fn dispatch_global_message_command(
         }
         constants::elm_value::GLOBAL_PRINT => {
             ctx.request_read_flag_no();
-            if let Some(s) = global_message_arg_str(args)
-                && !s.is_empty()
-            {
+            let text = global_message_arg_str(args)
+                .map(|s| expand_namae_flags(ctx, s))
+                .unwrap_or_default();
+            if !text.is_empty() {
                 stage::materialize_current_mwnd_clear_for_global_print(ctx);
-                syscom::append_current_save_message(ctx, s);
+                syscom::append_current_save_message(ctx, &text);
                 ctx.ui.show_message_bg(true);
-                ctx.ui.append_message(s);
+                ctx.ui.append_message(&text);
             }
             push_global_message_ok(ctx);
             Ok(true)
@@ -2051,7 +2123,7 @@ fn dispatch_global_message_command(
         constants::elm_value::GLOBAL_SET_NAMAE => {
             let name = global_message_arg_str(args).unwrap_or("");
             if !stage::cd_name_current_mwnd(ctx, name) {
-                ctx.ui.set_name(name.to_string());
+                ctx.ui.set_name(expand_namae_flags(ctx, name));
             }
             push_global_message_ok(ctx);
             Ok(true)
@@ -2608,7 +2680,68 @@ mod koe_wait_return_tests {
 
 #[cfg(test)]
 mod namae_flag_tests {
-    use super::{forms, namae_flag_target, zenkaku_alpha_index};
+    use super::{
+        CommandContext, expand_namae_flags, forms, namae_flag_target, zenkaku_alpha_index,
+    };
+    use std::path::PathBuf;
+
+    /// Context with the 名前フラグ lists pre-filled the way `namae("＊Ａ") = …`
+    /// leaves them at runtime.
+    fn ctx_with_namae(
+        global: &[(&str, &str)],
+        local: &[(&str, &str)],
+    ) -> CommandContext {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        for (list_form, entries) in [
+            (forms::codes::ELM_GLOBAL_NAMAE_GLOBAL as u32, global),
+            (forms::codes::ELM_GLOBAL_NAMAE_LOCAL as u32, local),
+        ] {
+            let list = ctx
+                .globals
+                .str_lists
+                .entry(list_form)
+                .or_insert_with(|| vec![String::new(); 26 + 26 * 26]);
+            for (flag, value) in entries {
+                let (_, index) = namae_flag_target(flag).expect("valid namae flag");
+                list[index as usize] = (*value).to_string();
+            }
+        }
+        ctx
+    }
+
+    #[test]
+    fn expands_flags_embedded_in_message_text() {
+        let ctx = ctx_with_namae(&[], &[("％Ｂ", "雪兎")]);
+        assert_eq!(expand_namae_flags(&ctx, "％Ｂ"), "雪兎");
+        assert_eq!(
+            expand_namae_flags(&ctx, "「迎えに来たぞ。％Ｂ、がんばってるみたいだな」"),
+            "「迎えに来たぞ。雪兎、がんばってるみたいだな」"
+        );
+    }
+
+    #[test]
+    fn two_letter_flags_win_and_unparsable_tokens_stay() {
+        let ctx = ctx_with_namae(&[("＊Ａ", "太郎"), ("＊ＡＢ", "花子")], &[]);
+        assert_eq!(expand_namae_flags(&ctx, "＊ＡＢ"), "花子");
+        assert_eq!(expand_namae_flags(&ctx, "＊Ａ"), "太郎");
+        assert_eq!(expand_namae_flags(&ctx, "100％です"), "100％です");
+    }
+
+    #[test]
+    fn character_index_suffix_selects_one_character() {
+        let ctx = ctx_with_namae(&[("＊Ｂ", "たろう")], &[]);
+        assert_eq!(
+            expand_namae_flags(&ctx, "＊Ｂ０、＊Ｂ１〜＊Ｂ２！！"),
+            "た、ろ〜う！！"
+        );
+        assert_eq!(expand_namae_flags(&ctx, "＊Ｂ３"), "");
+    }
+
+    #[test]
+    fn unset_flag_expands_to_nothing() {
+        let ctx = ctx_with_namae(&[], &[]);
+        assert_eq!(expand_namae_flags(&ctx, "【％Ａ】"), "【】");
+    }
 
     #[test]
     fn fullwidth_alpha_index_covers_a_to_z() {

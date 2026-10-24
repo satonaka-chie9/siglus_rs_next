@@ -4681,6 +4681,7 @@ impl<'a> SceneVm<'a> {
             CD_TEXT => {
                 let rf_flag_no = self.stream.pop_i32()?;
                 let text = self.pop_str()?;
+                let text = crate::runtime::forms::global::expand_namae_flags(&self.ctx, &text);
                 if !crate::runtime::forms::stage::cd_text_current_mwnd(
                     &mut self.ctx,
                     &text,
@@ -4693,6 +4694,7 @@ impl<'a> SceneVm<'a> {
             CD_NAME => {
                 let name = self.pop_str()?;
                 if !crate::runtime::forms::stage::cd_name_current_mwnd(&mut self.ctx, &name) {
+                    let name = crate::runtime::forms::global::expand_namae_flags(&self.ctx, &name);
                     self.ctx.ui.set_name(name);
                 }
                 self.drain_runtime_save_load_requests()?;
