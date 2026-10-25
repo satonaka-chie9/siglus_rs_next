@@ -88,6 +88,9 @@ pub trait FramebufferGame {
     fn cursor_visible(&self) -> bool {
         true
     }
+    /// Mutes output while the host is backgrounded; the host is not stepping
+    /// frames then, so this is the only thing that keeps sound off-screen.
+    fn set_audio_paused(&mut self, _paused: bool) {}
     fn title(&self) -> String;
     /// Saves persistent data and stops audio.
     fn shutdown(&mut self);

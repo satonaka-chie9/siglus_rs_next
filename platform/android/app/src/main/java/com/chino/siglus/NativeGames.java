@@ -61,5 +61,7 @@ public final class NativeGames {
     public static native void fbWheel(long handle, boolean up);
     public static native void fbKey(long handle, int code, boolean pressed);
     public static native void fbText(long handle, String text);
+    /** Mutes output while the Activity is backgrounded; sound keeps its position. */
+    public static native void fbSetAudioPaused(long handle, boolean paused);
     public static native void fbClose(long handle);
 }

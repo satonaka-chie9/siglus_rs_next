@@ -65,6 +65,8 @@ void siglus_android_set_native_messagebox_callback(
     void *user_data);
 void siglus_android_submit_messagebox_result(void *handle, uint64_t request_id, int64_t value);
 int32_t siglus_android_step(void *handle, uint32_t dt_ms);
+/* Silences output while the Activity is backgrounded (paused non-zero). */
+void siglus_android_set_audio_paused(void *handle, int32_t paused);
 void siglus_android_resize(void *handle, uint32_t surface_width_px, uint32_t surface_height_px);
 void siglus_android_set_surface(
     void *handle,
@@ -132,6 +134,8 @@ void game_fb_wheel(GameFbHandle *game, int32_t up);
  * 0x100+n F-n, 0x10000+c Unicode character c. */
 void game_fb_key(GameFbHandle *game, uint32_t code, int32_t pressed);
 void game_fb_text(GameFbHandle *game, const char *text_utf8);
+/* Silences output while the Activity is backgrounded (paused non-zero). */
+void game_fb_set_audio_paused(GameFbHandle *game, int32_t paused);
 int32_t game_fb_cursor_visible(GameFbHandle *game);
 const char *game_fb_title(GameFbHandle *game);
 void game_fb_close(GameFbHandle *game);

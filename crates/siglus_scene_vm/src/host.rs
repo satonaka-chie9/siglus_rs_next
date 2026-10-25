@@ -432,6 +432,12 @@ impl SiglusHost {
         Ok(self.pending_exit || (self.vm.is_halted() && self.flow.stack.is_empty()))
     }
 
+    /// Silences output while the host is backgrounded; frames are not stepping
+    /// then, so this is the only thing that keeps sound playing off-screen.
+    pub fn set_audio_paused(&mut self, paused: bool) {
+        self.vm.ctx.audio.set_suspended(paused);
+    }
+
     pub fn mouse_move(&mut self, x: f64, y: f64) {
         if self.native_messagebox_pending() {
             return;

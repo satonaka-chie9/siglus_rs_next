@@ -45,6 +45,8 @@ public final class NativeSiglus {
     public static native void submitMessageboxResult(long handle, long requestId, long value);
 
     public static native int step(long handle, int dtMs);
+    /** Mutes output while the Activity is backgrounded; sound keeps its position. */
+    public static native void setAudioPaused(long handle, boolean paused);
     public static native void resize(long handle, int widthPx, int heightPx);
     public static native boolean setSurface(long handle, Surface surface, int widthPx, int heightPx);
     public static native void touch(long handle, int phase, double xPx, double yPx);

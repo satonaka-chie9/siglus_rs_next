@@ -131,6 +131,10 @@ impl FramebufferGame for RealLiveGame {
         }
     }
 
+    fn set_audio_paused(&mut self, paused: bool) {
+        self.engine.machine.sys.sound.set_suspended(paused);
+    }
+
     fn shutdown(&mut self) {
         if !self.ended {
             reallive::save::save_global(&self.engine.machine).ok();

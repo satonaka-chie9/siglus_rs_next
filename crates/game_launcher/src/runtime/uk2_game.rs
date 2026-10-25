@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -72,6 +73,8 @@ impl Platform for ThreadPlatform {
 
 pub struct Uk2FramebufferGame {
     shared: Arc<Mutex<Shared>>,
+    /// Read by the audio thread through its `MusicPlayer`.
+    audio_paused: Arc<AtomicBool>,
     frame: Vec<u8>,
     thread: Option<JoinHandle<()>>,
     ended: bool,
@@ -90,11 +93,13 @@ impl Uk2FramebufferGame {
             ..Shared::default()
         }));
         let thread_shared = Arc::clone(&shared);
+        let audio_paused = Arc::new(AtomicBool::new(false));
+        let thread_audio_paused = Arc::clone(&audio_paused);
         let text_nls = nls.to_uk2();
         let thread = std::thread::Builder::new()
             .name("uk2-engine".to_owned())
             .spawn(move || {
-                let music = MusicPlayer::new()
+                let music = MusicPlayer::with_suspension(thread_audio_paused)
                     .map_err(|error| log::warn!("uk2: audio disabled: {error:#}"))
                     .ok();
                 let platform = ThreadPlatform {
@@ -117,6 +122,7 @@ impl Uk2FramebufferGame {
             .context("spawn UK2 engine thread")?;
         Ok(Self {
             shared,
+            audio_paused,
             frame: vec![0; SCREEN_W * SCREEN_H * 4],
             thread: Some(thread),
             ended: false,
@@ -229,6 +235,10 @@ impl FramebufferGame for Uk2FramebufferGame {
 
     fn title(&self) -> String {
         self.title.clone()
+    }
+
+    fn set_audio_paused(&mut self, paused: bool) {
+        self.audio_paused.store(paused, Ordering::Relaxed);
     }
 
     fn shutdown(&mut self) {

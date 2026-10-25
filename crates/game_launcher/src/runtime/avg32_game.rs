@@ -114,6 +114,10 @@ impl FramebufferGame for Avg32Game {
         self.engine.window_title().to_owned()
     }
 
+    fn set_audio_paused(&mut self, paused: bool) {
+        self.engine.set_audio_paused(paused);
+    }
+
     fn shutdown(&mut self) {
         self.engine.shutdown();
         self.ended = true;

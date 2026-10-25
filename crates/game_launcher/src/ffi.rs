@@ -284,6 +284,20 @@ pub unsafe extern "C" fn game_fb_text(game: *mut FbHandle, text: *const c_char) 
     }
 }
 
+/// Mutes (`paused` non-zero) or restores output.  Hosts call this when they go
+/// to the background, where they stop stepping frames but the audio device
+/// would otherwise keep playing.
+///
+/// # Safety
+///
+/// `game` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn game_fb_set_audio_paused(game: *mut FbHandle, paused: i32) {
+    if let Some(handle) = handle(game) {
+        handle.game.set_audio_paused(paused != 0);
+    }
+}
+
 /// 1 when the host should show its pointer.
 ///
 /// # Safety

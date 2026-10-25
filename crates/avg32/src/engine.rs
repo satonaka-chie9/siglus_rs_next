@@ -208,4 +208,9 @@ impl Avg32Engine {
         self.sys.sound.stop_all();
         self.sys.running = false;
     }
+
+    /// Mutes output while the host is backgrounded.
+    pub fn set_audio_paused(&mut self, paused: bool) {
+        self.sys.sound.set_suspended(paused);
+    }
 }

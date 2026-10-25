@@ -49,6 +49,7 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
     private boolean running;
     private long lastFrameNanos;
     private boolean skipping;
+    private boolean paused;
 
     @Nullable private Bitmap bitmap;
     @Nullable private ByteBuffer buffer;
@@ -129,6 +130,8 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
         }
         handle = h;
         loading.setVisibility(View.GONE);
+        // The game can finish opening after the player already left; keep it quiet.
+        NativeGames.fbSetAudioPaused(handle, paused);
         startLoop();
     }
 
@@ -386,11 +389,21 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
     @Override
     protected void onResume() {
         super.onResume();
+        paused = false;
+        if (handle != 0) {
+            NativeGames.fbSetAudioPaused(handle, false);
+        }
         startLoop();
     }
 
     @Override
     protected void onPause() {
+        paused = true;
+        // Stopping the frame loop freezes the game, but the audio device runs
+        // on its own thread: mute it or the home screen keeps hearing the BGM.
+        if (handle != 0) {
+            NativeGames.fbSetAudioPaused(handle, true);
+        }
         stopLoop();
         super.onPause();
     }

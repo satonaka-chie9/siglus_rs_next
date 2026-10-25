@@ -28,6 +28,7 @@ using create_fn_t = void* (*)(void* native_window_ptr,
 using set_messagebox_callback_fn_t = void (*)(void* handle, messagebox_callback_t callback, void* user_data);
 using submit_messagebox_result_fn_t = void (*)(void* handle, uint64_t request_id, int64_t value);
 using step_fn_t = int32_t (*)(void* handle, uint32_t dt_ms);
+using set_audio_paused_fn_t = void (*)(void* handle, int32_t paused);
 using resize_fn_t = void (*)(void* handle, uint32_t w_px, uint32_t h_px);
 using set_surface_fn_t = int32_t (*)(void* handle, void* native_window_ptr, uint32_t w_px, uint32_t h_px);
 using touch_fn_t = void (*)(void* handle, int32_t phase, double x_px, double y_px);
@@ -44,6 +45,7 @@ struct Api {
     set_messagebox_callback_fn_t set_messagebox_callback = nullptr;
     submit_messagebox_result_fn_t submit_messagebox_result = nullptr;
     step_fn_t step = nullptr;
+    set_audio_paused_fn_t set_audio_paused = nullptr;
     resize_fn_t resize = nullptr;
     set_surface_fn_t set_surface = nullptr;
     touch_fn_t touch = nullptr;
@@ -93,6 +95,7 @@ static void load_api_or_log() {
         g_api.set_messagebox_callback = reinterpret_cast<set_messagebox_callback_fn_t>(load_symbol("siglus_android_set_native_messagebox_callback"));
         g_api.submit_messagebox_result = reinterpret_cast<submit_messagebox_result_fn_t>(load_symbol("siglus_android_submit_messagebox_result"));
         g_api.step = reinterpret_cast<step_fn_t>(load_symbol("siglus_android_step"));
+        g_api.set_audio_paused = reinterpret_cast<set_audio_paused_fn_t>(load_symbol("siglus_android_set_audio_paused"));
         g_api.resize = reinterpret_cast<resize_fn_t>(load_symbol("siglus_android_resize"));
         g_api.set_surface = reinterpret_cast<set_surface_fn_t>(load_symbol("siglus_android_set_surface"));
         g_api.touch = reinterpret_cast<touch_fn_t>(load_symbol("siglus_android_touch"));
@@ -120,6 +123,9 @@ static void load_api_or_log() {
         }
         if (!g_api.right_click || !g_api.wheel) {
             LOGW("siglus_android_right_click / siglus_android_wheel are missing; multi-touch gestures disabled");
+        }
+        if (!g_api.set_audio_paused) {
+            LOGW("siglus_android_set_audio_paused is missing; sound keeps playing in the background");
         }
     });
 }
@@ -393,6 +399,14 @@ Java_com_chino_siglus_NativeSiglus_step(JNIEnv*, jclass, jlong handle, jint dt_m
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_setAudioPaused(JNIEnv*, jclass, jlong handle, jboolean paused) {
+    load_api_or_log();
+    if (g_api.set_audio_paused && handle != 0) {
+        g_api.set_audio_paused(reinterpret_cast<void*>(handle), paused ? 1 : 0);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_chino_siglus_NativeSiglus_resize(JNIEnv*, jclass, jlong handle, jint width_px, jint height_px) {
     load_api_or_log();
     if (!g_api.resize || handle == 0) {
@@ -533,6 +547,7 @@ struct GameApi {
     game_fb_xy_fn_t fb_pointer_move = nullptr;
     game_fb_xy_fn_t fb_pointer_button = nullptr;
     game_fb_int_fn_t fb_wheel = nullptr;
+    game_fb_int_fn_t fb_set_audio_paused = nullptr;
     game_fb_key_fn_t fb_key = nullptr;
     game_fb_text_fn_t fb_text = nullptr;
     game_fb_close_fn_t fb_close = nullptr;
@@ -557,6 +572,7 @@ static void load_game_api_or_log() {
         g_game_api.fb_pointer_move = reinterpret_cast<game_fb_xy_fn_t>(load_symbol("game_fb_pointer_move"));
         g_game_api.fb_pointer_button = reinterpret_cast<game_fb_xy_fn_t>(load_symbol("game_fb_pointer_button"));
         g_game_api.fb_wheel = reinterpret_cast<game_fb_int_fn_t>(load_symbol("game_fb_wheel"));
+        g_game_api.fb_set_audio_paused = reinterpret_cast<game_fb_int_fn_t>(load_symbol("game_fb_set_audio_paused"));
         g_game_api.fb_key = reinterpret_cast<game_fb_key_fn_t>(load_symbol("game_fb_key"));
         g_game_api.fb_text = reinterpret_cast<game_fb_text_fn_t>(load_symbol("game_fb_text"));
         g_game_api.fb_close = reinterpret_cast<game_fb_close_fn_t>(load_symbol("game_fb_close"));
@@ -705,6 +721,14 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_chino_siglus_NativeGames_fbWheel(JNIEnv*, jclass, jlong handle, jboolean up) {
     if (g_game_api.fb_wheel && handle != 0) {
         g_game_api.fb_wheel(reinterpret_cast<void*>(handle), up ? 1 : 0);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeGames_fbSetAudioPaused(JNIEnv*, jclass, jlong handle, jboolean paused) {
+    load_game_api_or_log();
+    if (g_game_api.fb_set_audio_paused && handle != 0) {
+        g_game_api.fb_set_audio_paused(reinterpret_cast<void*>(handle), paused ? 1 : 0);
     }
 }
 

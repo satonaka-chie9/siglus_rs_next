@@ -474,6 +474,19 @@ impl Sound {
         }
     }
 
+    /// Mutes the whole mixer without disturbing the per-channel script
+    /// volumes, so a backgrounded host can go quiet and resume into the same
+    /// mix with the sounds still at their current position.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(manager) = self.manager.as_mut() {
+            let volume = if suspended { 0.0 } else { 1.0 };
+            manager.main_track().set_volume(volume, Tween::default());
+        }
+        #[cfg(target_os = "horizon")]
+        let _ = suspended;
+    }
+
     fn apply_volume(&mut self, channel: usize) {
         #[cfg(not(target_os = "horizon"))]
         {

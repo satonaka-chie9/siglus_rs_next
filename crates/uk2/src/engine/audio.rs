@@ -1,6 +1,7 @@
 //! Audio output for the desktop player: streams the PMD/YM2608 model
 //! through kira.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -23,6 +24,8 @@ struct Shared {
 
 struct PmdSound {
     shared: Arc<Mutex<Shared>>,
+    /// Set by the host while it is backgrounded; read by the audio thread.
+    suspended: Arc<AtomicBool>,
     time: f64,
     previous: (f32, f32),
     current: (f32, f32),
@@ -49,7 +52,8 @@ impl Sound for PmdSound {
             self.current = shared.pmd.sample();
         }
         let t = self.time as f32;
-        let volume = shared.volume;
+        let suspended = self.suspended.load(Ordering::Relaxed);
+        let volume = shared.volume * if suspended { 0.0 } else { 1.0 };
         Frame {
             left: (self.previous.0 + (self.current.0 - self.previous.0) * t) * volume,
             right: (self.previous.1 + (self.current.1 - self.previous.1) * t) * volume,
@@ -61,7 +65,7 @@ impl Sound for PmdSound {
     }
 }
 
-struct PmdSoundData(Arc<Mutex<Shared>>);
+struct PmdSoundData(Arc<Mutex<Shared>>, Arc<AtomicBool>);
 
 impl SoundData for PmdSoundData {
     type Error = ();
@@ -71,6 +75,7 @@ impl SoundData for PmdSoundData {
         Ok((
             Box::new(PmdSound {
                 shared: self.0,
+                suspended: self.1,
                 time: 0.0,
                 previous: (0.0, 0.0),
                 current: (0.0, 0.0),
@@ -84,11 +89,19 @@ impl SoundData for PmdSoundData {
 pub struct MusicPlayer {
     _manager: AudioManager<DefaultBackend>,
     shared: Arc<Mutex<Shared>>,
+    suspended: Arc<AtomicBool>,
     score: Option<Vec<u8>>,
 }
 
 impl MusicPlayer {
     pub fn new() -> Result<Self> {
+        Self::with_suspension(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Plays into `suspended`, which the host raises while it is backgrounded.
+    /// The engine keeps running on its own thread, so silence the output
+    /// rather than stopping the music driver.
+    pub fn with_suspension(suspended: Arc<AtomicBool>) -> Result<Self> {
         let mut manager = AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())
             .context("open audio device")?;
         let shared = Arc::new(Mutex::new(Shared {
@@ -96,11 +109,12 @@ impl MusicPlayer {
             volume: 1.0,
         }));
         manager
-            .play(PmdSoundData(Arc::clone(&shared)))
+            .play(PmdSoundData(Arc::clone(&shared), Arc::clone(&suspended)))
             .map_err(|error| anyhow::anyhow!("start music stream: {error:?}"))?;
         Ok(Self {
             _manager: manager,
             shared,
+            suspended,
             score: None,
         })
     }

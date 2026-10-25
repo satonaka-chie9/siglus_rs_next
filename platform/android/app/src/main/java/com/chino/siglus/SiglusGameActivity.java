@@ -77,6 +77,8 @@ public final class SiglusGameActivity extends AppCompatActivity
      */
     private volatile boolean surfaceReady = false;
     private long lastFrameNs = 0;
+    /** Set while the Activity is backgrounded so a late engine start stays quiet. */
+    private volatile boolean paused = false;
 
     /** 0x1B is what the host maps to VmKey::Escape, the engine's own cancel/back key. */
     private static final int KEY_ESCAPE = 0x1B;
@@ -146,12 +148,22 @@ public final class SiglusGameActivity extends AppCompatActivity
     @Override
     protected void onResume() {
         super.onResume();
+        paused = false;
+        if (handle != 0) {
+            NativeSiglus.setAudioPaused(handle, false);
+        }
         applyImmersive();
         maybeStartFrameLoop();
     }
 
     @Override
     protected void onPause() {
+        paused = true;
+        // Stopping the frame loop freezes the game, but sound plays on the audio
+        // device's own thread: mute it or the home screen keeps hearing the BGM.
+        if (handle != 0) {
+            NativeSiglus.setAudioPaused(handle, true);
+        }
         stopFrameLoop();
         super.onPause();
     }
@@ -246,6 +258,7 @@ public final class SiglusGameActivity extends AppCompatActivity
         surfaceReady = true;
         sActivitiesByHandle.put(handle, new WeakReference<>(this));
         NativeSiglus.setNativeMessageboxCallback(handle);
+        NativeSiglus.setAudioPaused(handle, paused);
     }
 
     private void destroyEngine() {

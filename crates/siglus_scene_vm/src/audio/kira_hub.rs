@@ -265,4 +265,14 @@ impl AudioHub {
         *self.track_base_mut(kind) = volume_raw;
         self.apply_track_volume_fade(kind, fade_ms);
     }
+
+    /// Silences the whole mixer through the main track, which no category
+    /// volume write touches, so un-suspending restores exactly the mix the
+    /// scripts had built.  Sound keeps its position and loop phase.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        let amp = if suspended { 0.0 } else { 1.0 };
+        if let Some(manager) = self.manager.as_mut() {
+            manager.main_track().set_volume(Volume::Amplitude(amp), Tween::default());
+        }
+    }
 }

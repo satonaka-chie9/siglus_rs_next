@@ -67,6 +67,8 @@ void siglus_android_set_native_messagebox_callback(
     void *user_data);
 void siglus_android_submit_messagebox_result(void *handle, uint64_t request_id, int64_t value);
 int32_t siglus_android_step(void *handle, uint32_t dt_ms);
+/* Silences output while the Activity is backgrounded (paused non-zero). */
+void siglus_android_set_audio_paused(void *handle, int32_t paused);
 void siglus_android_resize(void *handle, uint32_t surface_width_px, uint32_t surface_height_px);
 void siglus_android_set_surface(
     void *handle,

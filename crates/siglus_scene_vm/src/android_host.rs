@@ -243,6 +243,17 @@ pub unsafe extern "C" fn siglus_android_step(handle: *mut c_void, dt_ms: u32) ->
     }
 }
 
+/// Silences audio while the Activity is backgrounded; the frame loop is
+/// stopped there, so nothing else would keep sound from playing off-screen.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_set_audio_paused(handle: *mut c_void, paused: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.set_audio_paused(paused != 0);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_android_resize(
     handle: *mut c_void,
