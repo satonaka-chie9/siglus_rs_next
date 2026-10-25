@@ -44,7 +44,10 @@ enum GameAudioSession {
             queue: .main
         ) { note in
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            guard type == AVAudioSession.InterruptionType.wasEnded.rawValue else { return }
+            // 2 == AVAudioSessionInterruptionTypeWasEnded.  The Swift case is
+            // spelled `wasEnded` in older SDKs and `ended` from iPhoneOS 26 on,
+            // so match the raw value both spellings share.
+            guard type == 2 else { return }
             configure()
         }
         _ = center.addObserver(
