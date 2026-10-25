@@ -235,6 +235,10 @@ final class SiglusPlayerViewController: UIViewController {
     }
 
     private func createEngineIfNeeded(wPx: UInt32, hPx: UInt32, scale: Double) {
+        // The Rust kira/cpal device is opened inside siglus_ios_create, so the
+        // audio session has to be active before that call.
+        GameAudioSession.configure()
+
         let viewPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(metalView).toOpaque())
 
         gameRoot.withCString { gameC in

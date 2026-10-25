@@ -255,6 +255,8 @@ final class FramebufferPlayerViewController: UIViewController {
     }
 
     private func open() {
+        GameAudioSession.configure()
+
         var error: UnsafeMutablePointer<CChar>? = nil
         let opened: OpaquePointer? = game.rootPath.withCString { root in
             game.engine.withCString { engine in
