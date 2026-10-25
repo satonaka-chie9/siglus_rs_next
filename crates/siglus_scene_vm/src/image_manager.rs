@@ -959,6 +959,24 @@ impl ImageManager {
         self.solid_to_id
             .retain(|_, id| id.album.strong_count() != 0);
     }
+
+    /// Forget the decoded image cached for `path` so the next `load_file`
+    /// re-reads it from disk.  `key_to_id` is keyed by path alone, so a file the
+    /// runtime rewrites in place - overwriting `savedata/NNNN.png` on a save -
+    /// would otherwise keep handing out the pixels decoded before the write.
+    pub fn invalidate_path(&mut self, path: &Path) {
+        let requested = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.project_dir.join(path)
+        };
+        let resolved = crate::resource::resolve_game_file(&requested)
+            .ok()
+            .flatten()
+            .unwrap_or(requested);
+        self.key_to_id.retain(|key, _| key.path != resolved);
+        self.g00_album_to_ids.remove(&resolved);
+    }
 }
 
 #[cfg(test)]
@@ -1310,5 +1328,54 @@ mod composed_g00_tests {
                 ra as u8,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod invalidate_path_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_thumb(path: &Path, red: u8) {
+        ::image::RgbaImage::from_pixel(1, 1, ::image::Rgba([red, 0, 0, 255]))
+            .save(path)
+            .expect("write thumb png");
+    }
+
+    #[test]
+    fn rewritten_file_is_redecoded_only_after_invalidate_path() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "siglus-thumb-reload-{}-{stamp}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let thumb = dir.0.join("0001.png");
+        write_thumb(&thumb, 10);
+
+        let mut images = ImageManager::new(dir.0.clone());
+        let first = images.load_file(&thumb, 0).unwrap();
+        assert_eq!(images.get(&first).unwrap().rgba, vec![10, 0, 0, 255]);
+
+        // An overwrite-save rewrites the slot picture while the menu still holds
+        // the handle it decoded, so the cache keeps serving the old pixels.
+        write_thumb(&thumb, 200);
+        let stale = images.load_file(&thumb, 0).unwrap();
+        assert_eq!(stale, first);
+        assert_eq!(images.get(&stale).unwrap().rgba, vec![10, 0, 0, 255]);
+
+        images.invalidate_path(&thumb);
+        let fresh = images.load_file(&thumb, 0).unwrap();
+        assert_eq!(images.get(&fresh).unwrap().rgba, vec![200, 0, 0, 255]);
     }
 }

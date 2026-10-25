@@ -1167,11 +1167,17 @@ fn write_slot_thumb_for_save_no(ctx: &mut CommandContext, save_no: usize) {
         SaveThumbType::Bmp => write_rgba_bmp_top_down(&path, &img),
         SaveThumbType::Png => write_rgba_png_opaque(&path, &img),
     };
-    if let Err(err) = result {
-        eprintln!(
+    match result {
+        Ok(()) => {
+            // The save menu decoded this slot's thumbnail before the write and
+            // `ImageManager` caches by path, so drop that entry or an overwrite
+            // keeps showing the previous save's picture.
+            ctx.images.invalidate_path(&path);
+        }
+        Err(err) => eprintln!(
             "[SG_SAVE] failed to write save thumb {}: {err:#}",
             path.display()
-        );
+        ),
     }
 }
 
