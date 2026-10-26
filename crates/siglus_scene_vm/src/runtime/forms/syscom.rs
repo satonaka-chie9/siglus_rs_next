@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::assets::RgbaImage;
+use crate::image_manager::ImageManager;
 use crate::original_save::{self, SaveKind};
 
 use super::prop_access;
@@ -2216,6 +2217,7 @@ fn slot_thumb_save_no(save_cnt: usize, quick_cnt: usize, quick: bool, idx: usize
 }
 
 fn remove_thumb_file(
+    images: &mut ImageManager,
     project_dir: &Path,
     save_cnt: usize,
     quick_cnt: usize,
@@ -2227,10 +2229,13 @@ fn remove_thumb_file(
         return;
     }
     let save_no = slot_thumb_save_no(save_cnt, quick_cnt, quick, idx);
-    remove_game_file(&thumb_path_for_no_with_config(project_dir, config, save_no));
+    let path = thumb_path_for_no_with_config(project_dir, config, save_no);
+    remove_game_file(&path);
+    images.invalidate_path(&path);
 }
 
 fn copy_thumb_file(
+    images: &mut ImageManager,
     project_dir: &Path,
     save_cnt: usize,
     quick_cnt: usize,
@@ -2254,9 +2259,11 @@ fn copy_thumb_file(
     } else {
         remove_game_file(&dst_path);
     }
+    images.invalidate_path(&dst_path);
 }
 
 fn swap_thumb_file(
+    images: &mut ImageManager,
     project_dir: &Path,
     save_cnt: usize,
     quick_cnt: usize,
@@ -2300,6 +2307,8 @@ fn swap_thumb_file(
         remove_game_file(&pb);
     }
     remove_game_file(&tmp);
+    images.invalidate_path(&pa);
+    images.invalidate_path(&pb);
 }
 
 fn copy_save_file(
@@ -2363,6 +2372,7 @@ fn swap_save_file(
 }
 
 fn copy_slot(
+    images: &mut ImageManager,
     project_dir: &Path,
     quick: bool,
     save_cnt: usize,
@@ -2382,6 +2392,7 @@ fn copy_slot(
     *ensure_slot(slots, dst) = src_slot;
     copy_save_file(project_dir, quick, save_cnt, quick_cnt, src, dst);
     copy_thumb_file(
+        images,
         project_dir,
         save_cnt,
         quick_cnt,
@@ -2394,6 +2405,7 @@ fn copy_slot(
 }
 
 fn change_slot(
+    images: &mut ImageManager,
     project_dir: &Path,
     quick: bool,
     save_cnt: usize,
@@ -2411,11 +2423,21 @@ fn change_slot(
     }
     slots.swap(a, b);
     swap_save_file(project_dir, quick, save_cnt, quick_cnt, a, b);
-    swap_thumb_file(project_dir, save_cnt, quick_cnt, quick, thumb_config, a, b);
+    swap_thumb_file(
+        images,
+        project_dir,
+        save_cnt,
+        quick_cnt,
+        quick,
+        thumb_config,
+        a,
+        b,
+    );
     true
 }
 
 fn delete_slot(
+    images: &mut ImageManager,
     project_dir: &Path,
     quick: bool,
     save_cnt: usize,
@@ -2437,7 +2459,15 @@ fn delete_slot(
     *ensure_slot(slots, idx) = deleted;
     let path = slot_path_with_counts(project_dir, quick, idx, save_cnt, quick_cnt);
     remove_game_file(&path);
-    remove_thumb_file(project_dir, save_cnt, quick_cnt, quick, thumb_config, idx);
+    remove_thumb_file(
+        images,
+        project_dir,
+        save_cnt,
+        quick_cnt,
+        quick,
+        thumb_config,
+        idx,
+    );
     existed
 }
 
@@ -5353,6 +5383,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let quick_cnt = configured_save_count(ctx, true);
             let thumb_config = save_thumb_config(ctx);
             let ok = copy_slot(
+                &mut ctx.images,
                 &ctx.project_dir,
                 false,
                 save_cnt,
@@ -5373,6 +5404,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let quick_cnt = configured_save_count(ctx, true);
             let thumb_config = save_thumb_config(ctx);
             let ok = copy_slot(
+                &mut ctx.images,
                 &ctx.project_dir,
                 true,
                 save_cnt,
@@ -5393,6 +5425,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let quick_cnt = configured_save_count(ctx, true);
             let thumb_config = save_thumb_config(ctx);
             let ok = change_slot(
+                &mut ctx.images,
                 &ctx.project_dir,
                 false,
                 save_cnt,
@@ -5413,6 +5446,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let quick_cnt = configured_save_count(ctx, true);
             let thumb_config = save_thumb_config(ctx);
             let ok = change_slot(
+                &mut ctx.images,
                 &ctx.project_dir,
                 true,
                 save_cnt,
@@ -5432,6 +5466,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let quick_cnt = configured_save_count(ctx, true);
             let thumb_config = save_thumb_config(ctx);
             let ok = delete_slot(
+                &mut ctx.images,
                 &ctx.project_dir,
                 false,
                 save_cnt,
@@ -5450,6 +5485,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let quick_cnt = configured_save_count(ctx, true);
             let thumb_config = save_thumb_config(ctx);
             let ok = delete_slot(
+                &mut ctx.images,
                 &ctx.project_dir,
                 true,
                 save_cnt,
@@ -7022,5 +7058,101 @@ mod global_save_init_tests {
         );
 
         let _ = fs::remove_dir_all(project_dir);
+    }
+}
+
+#[cfg(test)]
+mod slot_thumb_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SAVE_CNT: usize = 10;
+    const QUICK_CNT: usize = 4;
+
+    fn png_path(red: u8) -> RgbaImage {
+        RgbaImage {
+            width: 1,
+            height: 1,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![red, 0, 0, 255],
+        }
+    }
+
+    fn write_thumb(path: &Path, red: u8) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        write_rgba_png_opaque(path, &png_path(red)).unwrap();
+    }
+
+    fn project_dir() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "siglus-slot-thumb-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn png_config() -> SaveThumbConfig {
+        SaveThumbConfig {
+            enabled: true,
+            thumb_type: SaveThumbType::Png,
+            width: 1,
+            height: 1,
+        }
+    }
+
+    fn slot_thumb_path(dir: &Path, config: SaveThumbConfig, idx: usize) -> PathBuf {
+        let save_no = slot_thumb_save_no(SAVE_CNT, QUICK_CNT, false, idx);
+        thumb_path_for_no_with_config(dir, config, save_no)
+    }
+
+    #[test]
+    fn copy_slot_thumb_drops_the_destination_cache() {
+        let dir = project_dir();
+        let config = png_config();
+        let src = slot_thumb_path(&dir, config, 0);
+        let dst = slot_thumb_path(&dir, config, 1);
+        write_thumb(&src, 10);
+        write_thumb(&dst, 200);
+
+        let mut images = ImageManager::new(dir.clone());
+        // The save menu decoded the destination card before the copy; keeping that
+        // handle alive is what used to make the copy look like a no-op.
+        let before = images.load_file(&dst, 0).unwrap();
+        assert_eq!(images.get(&before).unwrap().rgba, vec![200, 0, 0, 255]);
+
+        copy_thumb_file(&mut images, &dir, SAVE_CNT, QUICK_CNT, false, config, 0, 1);
+
+        let after = images.load_file(&dst, 0).unwrap();
+        assert_eq!(images.get(&after).unwrap().rgba, vec![10, 0, 0, 255]);
+        assert_ne!(after, before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_slot_thumb_drops_both_caches() {
+        let dir = project_dir();
+        let config = png_config();
+        let a = slot_thumb_path(&dir, config, 0);
+        let b = slot_thumb_path(&dir, config, 1);
+        write_thumb(&a, 10);
+        write_thumb(&b, 200);
+
+        let mut images = ImageManager::new(dir.clone());
+        let a_before = images.load_file(&a, 0).unwrap();
+        let b_before = images.load_file(&b, 0).unwrap();
+
+        swap_thumb_file(&mut images, &dir, SAVE_CNT, QUICK_CNT, false, config, 0, 1);
+
+        let a_after = images.load_file(&a, 0).unwrap();
+        assert_eq!(images.get(&a_after).unwrap().rgba, vec![200, 0, 0, 255]);
+        let b_after = images.load_file(&b, 0).unwrap();
+        assert_eq!(images.get(&b_after).unwrap().rgba, vec![10, 0, 0, 255]);
+        assert_ne!(a_after, a_before);
+        assert_ne!(b_after, b_before);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
