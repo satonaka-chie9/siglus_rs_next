@@ -1428,6 +1428,10 @@ impl VmWait {
         self.selbtn || self.group_selection.is_some()
     }
 
+    pub(crate) fn waiting_selbtn(&self) -> bool {
+        self.selbtn
+    }
+
     pub fn wait_input_key(&mut self, skip_disabled: bool) {
         self.mark_block_request();
         self.waiting_for_key = true;

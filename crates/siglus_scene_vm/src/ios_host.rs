@@ -16,6 +16,7 @@ use crate::host::{
     default_frame_interval_ms,
 };
 use crate::render::Renderer;
+use crate::runtime::input::VmMouseButton;
 
 static IOS_PANIC_HOOK: Once = Once::new();
 
@@ -300,6 +301,37 @@ pub unsafe extern "C" fn siglus_ios_touch(
     // UIKit delivers points.  The VM input model is logical coordinates, so pass
     // points directly.
     host.touch(phase, x_points, y_points);
+}
+
+/// Right-button edge at the current pointer position, used by the iOS
+/// two-finger tap gesture.  `pressed` is 1 for the down edge and 0 for the up
+/// edge.  The recognizer delivers the two edges in separate display-link ticks
+/// on purpose: a down+up pair that lands inside one pump interval is not a
+/// click for the engine, exactly like a desktop right click that is too fast to
+/// be observed.  The VM maps the right button to its cancel / menu behaviour.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_right_button(handle: *mut c_void, pressed: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    if pressed != 0 {
+        host.mouse_down(VmMouseButton::Right);
+    } else {
+        host.mouse_up(VmMouseButton::Right);
+    }
+}
+
+/// Mouse-wheel notch from the iOS two-finger swipe gesture.  Positive `delta_y`
+/// scrolls up (opens the message backlog), negative scrolls down (advances the
+/// message), matching the desktop wheel mapping and the Android gesture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_wheel(handle: *mut c_void, delta_y: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.mouse_wheel(delta_y);
 }
 
 #[unsafe(no_mangle)]

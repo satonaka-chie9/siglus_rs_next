@@ -167,6 +167,7 @@ non-Siglus games. See [crates/game_launcher](crates/game_launcher/README.md).
 ## Documentation Availability
 * API documentation is available at [docs](https://xmoezzz.github.io/siglus_rs/)
 * [PS Vita port](platform/vita/README.md) — experimental SiglusEngine player (`siglus-psvita.vpk` on the releases page); installing it and a game is described there. [Roadmap](platform/vita/ROADMAP.md).
+* [iOS build with xtool](platform/ios/XTOOL.md) (Japanese) — produce the launcher `.ipa` on Linux, without Xcode or a macOS CI runner: `platform/scripts/build_ios_xtool_ipa.sh`.
 
 ## Run
 

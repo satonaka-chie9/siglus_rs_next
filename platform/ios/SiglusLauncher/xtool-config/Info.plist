@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Overlay merged over the Info.plist that xtool generates
+  (xtool.yml: infoPath). Only the keys that differ from xtool's defaults
+  belong here; xtool already provides CFBundleName / CFBundleExecutable /
+  CFBundleIdentifier / MinimumOSVersion / UIDeviceFamily / UILaunchScreen.
+
+  The Xcode side keeps its full plist at SiglusLauncher/Info.plist, which
+  cannot be reused as-is because it references $(...) build variables.
+-->
+<plist version="1.0">
+<dict>
+	<!-- Expose Documents to the Files app (same as the Xcode target). -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<!-- Landscape only, like project.yml's UISupportedInterfaceOrientations. -->
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+</dict>
+</plist>

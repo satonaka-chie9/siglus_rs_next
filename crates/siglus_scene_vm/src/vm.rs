@@ -423,6 +423,12 @@ pub struct SceneVm<'a> {
     scene_stack: Vec<SceneExecFrame<'a>>,
     save_point: Option<VmResumePoint<'a>>,
     sel_point_stack: Vec<VmResumePoint<'a>>,
+    // Resume point captured while a SELBTN choice menu is displayed (the
+    // script is blocked mid-command, PC already advanced past the SELBTN
+    // call).  RETURN_TO_SEL must replay the command dispatch, not continue
+    // past it with the same result, so BACK re-opens the choice list.
+    selbtn_open_point: Option<VmResumePoint<'a>>,
+    selbtn_wait_seen: bool,
     current_scene_no: Option<usize>,
     current_scene_name: Option<String>,
     current_line_no: i32,
@@ -983,6 +989,8 @@ impl<'a> SceneVm<'a> {
             scene_stack: Vec::new(),
             save_point: None,
             sel_point_stack: Vec::new(),
+            selbtn_open_point: None,
+            selbtn_wait_seen: false,
             current_scene_no: None,
             current_scene_name: None,
             current_line_no: -1,
@@ -1043,6 +1051,8 @@ impl<'a> SceneVm<'a> {
             scene_stack: Vec::new(),
             save_point: None,
             sel_point_stack: Vec::new(),
+            selbtn_open_point: None,
+            selbtn_wait_seen: false,
             current_scene_no: None,
             current_scene_name: None,
             current_line_no: -1,
@@ -3633,6 +3643,7 @@ impl<'a> SceneVm<'a> {
                 self.current_scene_name()
             );
         }
+        self.note_selbtn_open_edge();
         self.drain_pending_button_actions()?;
         if self.ctx.globals.syscom.pending_proc.is_some() {
             if trace || self.runtime_options.sg_debug {
@@ -3657,12 +3668,25 @@ impl<'a> SceneVm<'a> {
         self.ctx.tick_frame();
 
         if let Some(result) = self.ctx.take_pending_sel_point_result() {
-            // Original decide(): push result, then tnm_set_sel_point().  Keep
-            // the live command return path untouched while storing a resume
-            // point whose int stack has the same observable shape.
-            self.int_stack.push(result);
-            let point = self.make_resume_point();
-            let _ = self.int_stack.pop();
+            // Prefer the resume point captured while the choice menu was
+            // displayed: there the script is blocked mid-SELBTN, so a
+            // restore re-displays the choices.  A point built from the
+            // current post-decide state would resume after the command
+            // with the same result and RETURN_TO_SEL would look like a
+            // no-op (observed in Summer Pockets).
+            let point = match self.selbtn_open_point.clone() {
+                Some(point) => point,
+                None => {
+                    // Original decide(): push result, then tnm_set_sel_point().
+                    // Keep the live command return path untouched while
+                    // storing a resume point whose int stack has the same
+                    // observable shape.
+                    self.int_stack.push(result);
+                    let point = self.make_resume_point();
+                    let _ = self.int_stack.pop();
+                    point
+                }
+            };
             self.sel_point_stack.clear();
             self.sel_point_stack.push(point);
         }
@@ -3941,6 +3965,8 @@ impl<'a> SceneVm<'a> {
         self.save_point = None;
         self.ctx.local_save_snapshot = None;
         self.sel_point_stack.clear();
+        self.selbtn_open_point = None;
+        self.selbtn_wait_seen = false;
         self.current_scene_no = Some(scene_no);
         self.current_scene_name = Some(scene_name.to_string());
         self.current_line_no = -1;
@@ -3997,6 +4023,13 @@ impl<'a> SceneVm<'a> {
         self.ctx.current_scene_name = self.current_scene_name.clone();
         self.ctx.current_line_no = self.current_line_no as i64;
         self.ctx.wait = runtime::wait::VmWait::default();
+        if self.ctx.globals.selbtn.started && self.ctx.globals.selbtn.processing_flag_2 {
+            // The snapshot was taken mid-SELBTN dispatch while the choice
+            // menu was displayed.  Block again so a fresh decide delivers
+            // the result instead of the pump falling through with a
+            // default return value.
+            self.ctx.wait.wait_selbtn();
+        }
         self.ctx.stack.clear();
         self.halted = false;
         self.delayed_ret_form = None;
@@ -4004,6 +4037,22 @@ impl<'a> SceneVm<'a> {
 
     pub fn has_sel_point(&self) -> bool {
         !self.sel_point_stack.is_empty()
+    }
+
+    fn note_selbtn_open_edge(&mut self) {
+        if self.ctx.wait.waiting_selbtn() {
+            if !self.selbtn_wait_seen {
+                self.selbtn_wait_seen = true;
+                // Only snapshot a menu that is still open.  A quick tap can
+                // decide before the next tick; that state is no better than
+                // the post-decide fallback in tick_frame.
+                if self.ctx.globals.selbtn.started {
+                    self.selbtn_open_point = Some(self.make_resume_point());
+                }
+            }
+        } else {
+            self.selbtn_wait_seen = false;
+        }
     }
 
     pub fn restore_last_sel_point(&mut self) -> bool {
@@ -12866,6 +12915,8 @@ impl<'a> SceneVm<'a> {
         self.scene_stack.clear();
         self.scene_user_props.clear();
         self.sel_point_stack.clear();
+        self.selbtn_open_point = None;
+        self.selbtn_wait_seen = false;
         self.save_point = None;
         self.ctx.local_save_snapshot = None;
         self.ctx.begin_runtime_load_apply();
@@ -16254,5 +16305,87 @@ mod call_frame_save_metadata_tests {
         assert_eq!(restored.return_pc, 0x1234);
         assert_eq!(restored.return_scene_name.as_deref(), Some("caller_scene"));
         assert_eq!(restored.return_line_no, 2605);
+    }
+}
+
+#[cfg(test)]
+mod selbtn_return_to_sel_tests {
+    use super::*;
+    use crate::runtime::globals::{BtnSelectChoiceState, BtnSelectRuntimeState};
+    use crate::scene_stream::SceneStream;
+    use std::path::PathBuf;
+
+    fn empty_scene_chunk() -> Vec<u8> {
+        const HEADER_WORDS: usize = 33;
+        const HEADER_SIZE: i32 = (HEADER_WORDS * 4) as i32;
+        let mut words = [0i32; HEADER_WORDS];
+        for idx in [
+            0usize, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+        ] {
+            words[idx] = HEADER_SIZE;
+        }
+        let mut out = Vec::with_capacity(HEADER_SIZE as usize);
+        for word in words {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    fn vm_with_open_choices() -> SceneVm<'static> {
+        let chunk = Box::leak(empty_scene_chunk().into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("empty scene stream");
+        let mut vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+        let mut sel = BtnSelectRuntimeState::default();
+        sel.started = true;
+        sel.appear_flag = true;
+        sel.processing_flag_0 = true;
+        sel.processing_flag_2 = true;
+        sel.choices = vec![
+            BtnSelectChoiceState {
+                item_type: 1,
+                text: "left".to_string(),
+                ..Default::default()
+            },
+            BtnSelectChoiceState {
+                item_type: 1,
+                text: "right".to_string(),
+                ..Default::default()
+            },
+        ];
+        vm.ctx.globals.selbtn = sel;
+        vm.ctx.wait.wait_selbtn();
+        vm
+    }
+
+    #[test]
+    fn return_to_sel_reopens_the_choice_menu_instead_of_continuing() {
+        let mut vm = vm_with_open_choices();
+        // The tick right after the SELBTN dispatch captures the open menu.
+        vm.tick_frame().expect("tick");
+        assert!(vm.selbtn_open_point.is_some(), "open menu must be captured");
+
+        // A decide commits the sel point from the captured open state.
+        vm.ctx.request_sel_point_with_result(0);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "decide must commit a sel point");
+
+        assert!(vm.restore_last_sel_point(), "BACK must find the sel point");
+        assert!(
+            vm.ctx.globals.selbtn.started,
+            "BACK must re-display the choice menu, not resume past the selection"
+        );
+        assert!(vm.is_blocked(), "restored menu must keep the script blocked");
+    }
+
+    #[test]
+    fn quick_decide_before_first_tick_falls_back_without_capturing_decided_state() {
+        let mut vm = vm_with_open_choices();
+        // Simulate a zero-pump tap: decide happens before any tick_frame, so
+        // there is no open-menu state to capture; the post-decide fallback
+        // point must still be committed so the sel point exists.
+        vm.ctx.globals.selbtn.started = false;
+        vm.ctx.request_sel_point_with_result(1);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "fallback sel point must still commit");
     }
 }

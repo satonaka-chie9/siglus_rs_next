@@ -1,0 +1,21 @@
+# xtool project configuration for the siglus_rs iOS launcher.
+# Consumed by `xtool dev build` / `xtool dev run`; see platform/ios/XTOOL.md.
+#
+# Keys understood by xtool 1.24: version, orgID | bundleID, product, infoPath,
+# entitlementsPath, iconPath, resources, extensions, skipLSP.
+version: 1
+
+# Same identifier as project.yml. Note that xtool prefixes bundle IDs with
+# "XTL-<account id>." when signing with a free (unenrolled) Apple ID, so the
+# installed app may report e.g. XTL-1234.com.chino.siglus.
+bundleID: com.chino.siglus
+
+# Keys here are merged over the Info.plist that xtool generates; keep only what
+# differs from the generated defaults (UIFileSharingEnabled and friends).
+infoPath: xtool-config/Info.plist
+
+# Loose png copied to the app bundle root and referenced by CFBundleIconFile.
+# build_ios_xtool_ipa.sh writes it from
+# SiglusLauncher/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png,
+# because "~-style" resource names are unreliable outside an asset catalog.
+iconPath: Vendor/ios/AppIcon.png

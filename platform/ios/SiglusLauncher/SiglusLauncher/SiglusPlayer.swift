@@ -43,6 +43,12 @@ private func siglus_ios_destroy(_ handle: UnsafeMutableRawPointer?) -> Void
 @_silgen_name("siglus_ios_touch")
 private func siglus_ios_touch(_ handle: UnsafeMutableRawPointer?, _ phase: Int32, _ xPoints: Double, _ yPoints: Double) -> Void
 
+@_silgen_name("siglus_ios_right_button")
+private func siglus_ios_right_button(_ handle: UnsafeMutableRawPointer?, _ pressed: Int32) -> Void
+
+@_silgen_name("siglus_ios_wheel")
+private func siglus_ios_wheel(_ handle: UnsafeMutableRawPointer?, _ deltaY: Int32) -> Void
+
 typealias SiglusMessageboxCallback = @convention(c) (
     UnsafeMutableRawPointer?,
     UInt64,
@@ -90,17 +96,26 @@ func siglus_ios_messagebox_callback(
 
 // MARK: - Metal-backed UIView for wgpu
 
+/// Presents the VM frames and turns touches into mouse input with the same
+/// grammar as the Android viewer: a one-finger tap or drag moves the pointer
+/// and presses the left button, a two-finger tap is a right click, and a
+/// vertical two-finger swipe is the mouse wheel.
 final class SiglusMetalView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
     // phase: 0 began, 1 moved, 2 ended, 3 cancelled
     var onTouch: ((Int32, Double, Double) -> Void)?
+    /// Right button edge, from the two-finger tap.
+    var onRightButton: ((Bool) -> Void)?
+    /// Mouse-wheel notch in VM delta units, from the two-finger swipe.
+    var onWheel: ((Int32) -> Void)?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true
         backgroundColor = .black
         isUserInteractionEnabled = true
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
     }
 
     required init?(coder: NSCoder) {
@@ -108,7 +123,7 @@ final class SiglusMetalView: UIView {
         isOpaque = true
         backgroundColor = .black
         isUserInteractionEnabled = true
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
     }
 
     func configureScale(_ scale: CGFloat) {
@@ -124,16 +139,212 @@ final class SiglusMetalView: UIView {
         }
     }
 
-    private func send(_ phase: Int32, _ touches: Set<UITouch>) {
-        guard let t = touches.first else { return }
-        let p = t.location(in: self) // points
-        onTouch?(phase, Double(p.x), Double(p.y))
+    // MARK: Gesture grammar
+
+    /// The VM registers a click only when it can observe the press in one pump
+    /// and the release in a later one, so a tap never delivers both edges at
+    /// once.  This is how long the right button stays held before its release
+    /// follows; the script has to poll the pressed state at least once in that
+    /// window, so it is deliberately longer than one frame.
+    private static let rightButtonHold: TimeInterval = 0.12
+    /// Vertical two-finger travel (points) that makes one mouse-wheel notch.
+    private static let wheelStep: CGFloat = 48
+    /// One wheel notch in VM delta units (matches the desktop LineDelta*120 mapping).
+    private static let wheelNotch: Int32 = 120
+
+    private var multiTouch = false
+    private var leftDown = false
+    private var rightDown = false
+    private var lastPoint: CGPoint = .zero
+    /// The finger that started the gesture; it owns the pointer position.
+    private var trackedTouch: UITouch?
+    private var wheelAnchorY: CGFloat = 0
+    private var wheelAccum: CGFloat = 0
+    private var wheelUsed = false
+    private var pendingRightRelease: DispatchWorkItem?
+    /// Display-link ticks since the player started.  The engine only runs its
+    /// script once per tick, so a press and a release that both arrive between
+    /// two ticks are a single, invisible event to it.
+    private var pumpSeq: UInt64 = 0
+    /// The tick the current press was delivered in, and a release that has to
+    /// wait for the next one.  Without this a quick tap never registers as a
+    /// click on the OBJECT-button screens, while the same tap held for two
+    /// frames does.
+    private var downPumpSeq: UInt64 = 0
+    private var pendingRelease: (phase: Int32, point: CGPoint)?
+
+    private func deliver(_ phase: Int32, at point: CGPoint) {
+        onTouch?(phase, Double(point.x), Double(point.y))
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send(0, touches) }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send(1, touches) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send(2, touches) }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { send(3, touches) }
+    private func sendTouch(_ phase: Int32) {
+        if phase == 0 {
+            // A new press must never overtake the release it follows, and that
+            // release belongs to the previous position, not to this one.
+            flushPendingRelease(force: true)
+            downPumpSeq = pumpSeq
+            deliver(0, at: lastPoint)
+            return
+        }
+        if (phase == 2 || phase == 3) && pumpSeq == downPumpSeq {
+            // The press has not been seen by a pump yet: hold the release until
+            // the next tick so the engine can observe press, then release.
+            pendingRelease = (phase, lastPoint)
+            return
+        }
+        deliver(phase, at: lastPoint)
+    }
+
+    /// Called by the player once per display-link tick after the script ran.
+    func notePump() {
+        pumpSeq += 1
+        flushPendingRelease(force: false)
+    }
+
+    private func flushPendingRelease(force: Bool) {
+        guard let pending = pendingRelease else { return }
+        if !force && pumpSeq <= downPumpSeq { return }
+        pendingRelease = nil
+        deliver(pending.phase, at: pending.point)
+    }
+
+    private func triggerRightClick() {
+        // Move the pointer first, then hold the button across pumps so the
+        // engine sees a press followed by a release.
+        sendTouch(1)
+        rightDown = true
+        onRightButton?(true)
+        pendingRightRelease?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.rightDown else { return }
+            self.rightDown = false
+            self.pendingRightRelease = nil
+            self.onRightButton?(false)
+        }
+        pendingRightRelease = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + SiglusMetalView.rightButtonHold,
+            execute: work
+        )
+    }
+
+    private func releaseRightButton() {
+        guard rightDown else { return }
+        rightDown = false
+        pendingRightRelease?.cancel()
+        pendingRightRelease = nil
+        onRightButton?(false)
+    }
+
+    private func resetGesture() {
+        multiTouch = false
+        leftDown = false
+        wheelAnchorY = 0
+        wheelAccum = 0
+        wheelUsed = false
+        trackedTouch = nil
+    }
+
+    /// The fingers that are still on the glass.  UIKit also reports touches that
+    /// just lifted or were cancelled through `allTouches`, so filter by phase.
+    private func activeTouches(_ touches: Set<UITouch>, _ event: UIEvent?) -> [UITouch] {
+        let active = (event?.allTouches ?? touches).filter {
+            $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+        }
+        return Array(active)
+    }
+
+    private func averageY(_ touches: [UITouch]) -> CGFloat {
+        guard !touches.isEmpty else { return lastPoint.y }
+        var sum: CGFloat = 0
+        for t in touches {
+            sum += t.location(in: self).y
+        }
+        return sum / CGFloat(touches.count)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let active = activeTouches(touches, event)
+        if active.count >= 2 {
+            guard !multiTouch else { return }
+            // The gesture is a right click or a wheel swipe now, so release the
+            // left button that the first finger is holding.
+            multiTouch = true
+            if leftDown {
+                leftDown = false
+                sendTouch(2)
+            }
+            wheelAnchorY = averageY(active)
+            wheelAccum = 0
+            return
+        }
+        guard let t = touches.first else { return }
+        trackedTouch = t
+        lastPoint = t.location(in: self)
+        multiTouch = false
+        wheelUsed = false
+        wheelAccum = 0
+        // Press right away: the release follows when the finger lifts, which is
+        // a later pump, and that is what the engine counts as a click.
+        leftDown = true
+        sendTouch(0)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let active = activeTouches(touches, event)
+        if multiTouch {
+            // While two fingers are down the pointer stays where it is and only
+            // the wheel moves.  Once one of them lifts the gesture is over as far
+            // as the VM is concerned, so a lone remaining finger must not drag.
+            guard active.count >= 2 else { return }
+            let y = averageY(active)
+            wheelAccum += y - wheelAnchorY
+            wheelAnchorY = y
+            while abs(wheelAccum) >= SiglusMetalView.wheelStep {
+                // Swipe down = wheel up (open backlog), swipe up = advance.
+                let up = wheelAccum > 0
+                onWheel?(up ? SiglusMetalView.wheelNotch : -SiglusMetalView.wheelNotch)
+                wheelAccum += up ? -SiglusMetalView.wheelStep : SiglusMetalView.wheelStep
+                wheelUsed = true
+            }
+            return
+        }
+        guard !active.isEmpty else { return }
+        let t = active.first { $0 === trackedTouch } ?? active[0]
+        lastPoint = t.location(in: self)
+        sendTouch(1)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard activeTouches(touches, event).isEmpty else {
+            // One finger lifted but the gesture continues; wait for the last one
+            // so a two-finger tap still ends as a single right click.
+            return
+        }
+        if let t = touches.first {
+            lastPoint = t.location(in: self)
+        }
+        if multiTouch {
+            if !wheelUsed {
+                triggerRightClick()
+            }
+        } else if leftDown {
+            leftDown = false
+            sendTouch(2)
+        } else {
+            sendTouch(1)
+        }
+        resetGesture()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if leftDown {
+            leftDown = false
+            sendTouch(3)
+        }
+        releaseRightButton()
+        resetGesture()
+    }
 }
 
 // MARK: - UIViewController that owns the engine + CADisplayLink
@@ -178,6 +389,17 @@ final class SiglusPlayerViewController: UIViewController {
             guard let h = self.handle else { return }
             let gamePoint = self.mapPointToGame(x: x, y: y)
             siglus_ios_touch(h, phase, gamePoint.x, gamePoint.y)
+        }
+        metalView.onRightButton = { [weak self] pressed in
+            guard let self = self else { return }
+            guard let h = self.handle else { return }
+            siglus_ios_right_button(h, pressed ? 1 : 0)
+        }
+        // The wheel is a delta, so it needs no viewport mapping.
+        metalView.onWheel = { [weak self] deltaY in
+            guard let self = self else { return }
+            guard let h = self.handle else { return }
+            siglus_ios_wheel(h, deltaY)
         }
     }
 
@@ -334,6 +556,8 @@ final class SiglusPlayerViewController: UIViewController {
         let dtMs = UInt32((clamped * 1000.0).rounded(.toNearestOrAwayFromZero))
 
         let status = siglus_ios_step(handle, dtMs)
+        // One pump done: a release that waited for it can now go out.
+        metalView.notePump()
         if status == 1 {
             print("[SIGLUS_IOS_STATUS] swift engine requested exit; returning to launcher")
             onExit()

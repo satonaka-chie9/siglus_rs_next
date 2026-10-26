@@ -71,6 +71,13 @@ xcuserdata/
 /ios/SiglusLauncher/libsiglus.a
 /ios/SiglusLauncher/libsiglus.dylib
 
+# xtool (SwiftPM) build products: .app/.ipa land in xtool/, SwiftPM scratch in .build/
+/ios/SiglusLauncher/xtool/
+/ios/SiglusLauncher/.build/
+/ios/SiglusLauncher/.swiftpm/
+/ios/SiglusLauncher/.bsp/
+/ios/SiglusLauncher/Package.resolved
+
 # macOS generated products and copied Rust artifacts
 /macos/SiglusLauncher/build/
 /macos/SiglusLauncher/DerivedData/

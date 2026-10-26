@@ -8,6 +8,18 @@ on:
       - "v*"
   pull_request:
     branches: ["main"]
+  # Manual runs default to the iOS job only: macOS runners bill 10x of the free
+  # plan quota, so `Run workflow` is the "build me one IPA" escape hatch.
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Which artifacts to build on GitHub runners"
+        type: choice
+        required: true
+        default: ios-only
+        options:
+          - ios-only
+          - all
 
 permissions:
   contents: read
@@ -44,6 +56,7 @@ jobs:
 
   linux_x86_64:
     name: linux-x86_64 (ubuntu-22.04)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -93,6 +106,7 @@ jobs:
 
   linux_aarch64:
     name: linux-aarch64 (ubuntu-22.04-arm)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: ubuntu-22.04-arm
 
     steps:
@@ -142,6 +156,7 @@ jobs:
 
   freebsd:
     name: freebsd-x86_64
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -206,6 +221,7 @@ jobs:
 
   wasm:
     name: wasm
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -239,6 +255,7 @@ jobs:
 
   vita_image:
     name: vita build image
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     uses: ./.github/workflows/vita-image.yml
     permissions:
       contents: read
@@ -246,6 +263,7 @@ jobs:
 
   vita:
     name: psvita (vpk)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     needs: vita_image
     runs-on: ubuntu-22.04
     permissions:
@@ -294,6 +312,7 @@ jobs:
 
   switch_image:
     name: switch build image
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     uses: ./.github/workflows/switch-image.yml
     permissions:
       contents: read
@@ -301,6 +320,7 @@ jobs:
 
   switch:
     name: switch (nro)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     needs: switch_image
     runs-on: ubuntu-22.04
     permissions:
@@ -340,6 +360,7 @@ jobs:
 
   macos:
     name: macos (arm64 + x86_64 + universal dmg)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: macos-15
 
     steps:
@@ -438,8 +459,14 @@ jobs:
           path: dist/macos/Siglus-universal.dmg
           if-no-files-found: error
 
+  # macOS runners bill 10x of the free plan's minutes, so this job is kept off
+  # branch pushes and pull requests. Daily builds of the same IPA happen locally
+  # with xtool instead: platform/scripts/build_ios_xtool_ipa.sh
+  # (platform/ios/XTOOL.md). Run this job from Actions' "Run workflow" (scope:
+  # ios-only) or by pushing a v* tag.
   ios:
     name: ios (ipa only)
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-15
 
     steps:
@@ -509,6 +536,7 @@ jobs:
 
   windows:
     name: windows (x64 + arm64)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: windows-2022
 
     steps:
@@ -573,6 +601,7 @@ jobs:
 
   android:
     name: android
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -717,7 +746,10 @@ jobs:
   prerelease:
     name: Publish GitHub Pre-release (non-tag pushes only)
     if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
-    needs: [meta, linux_x86_64, linux_aarch64, freebsd, wasm, vita, switch, macos, ios, windows, android]
+    # The ios job is macOS-runner only work (tags + workflow_dispatch), so it is
+    # deliberately not a dependency here; the upload step below tolerates its
+    # artifact being absent.
+    needs: [meta, linux_x86_64, linux_aarch64, freebsd, wasm, vita, switch, macos, windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -762,7 +794,10 @@ jobs:
             --title "siglus v${{ needs.meta.outputs.version }} pre-release (${{ steps.vars.outputs.short_sha }})" \
             --notes "$NOTES"
 
-          gh release upload pre-release \
+          # Jobs that were skipped (ios on a plain push) leave no artifact, so
+          # only upload what actually landed in _artifacts.
+          ASSETS=()
+          for asset in \
             _artifacts/siglus-linux-x86_64/siglus-linux-x86_64.tar.gz \
             _artifacts/siglus-linux-aarch64/siglus-linux-aarch64.tar.gz \
             _artifacts/siglus-freebsd-x86_64/siglus-freebsd-x86_64.tar.gz \
@@ -776,6 +811,20 @@ jobs:
             _artifacts/siglus-windows/siglus.exe \
             _artifacts/siglus-windows/siglus_arm64.exe \
             _artifacts/siglus-android/app-release.apk
+          do
+            if [[ -f "$asset" ]]; then
+              ASSETS+=("$asset")
+            else
+              echo "skipping absent artifact: $asset"
+            fi
+          done
+
+          if [[ ${#ASSETS[@]} -eq 0 ]]; then
+            echo "ERROR: no artifacts to upload" >&2
+            exit 1
+          fi
+
+          gh release upload pre-release "${ASSETS[@]}"
 
   release:
     name: Publish GitHub Release (tags only)

@@ -103,8 +103,11 @@ final class FramebufferGameView: UIView {
             twoFingerStart = centroid(all)
             twoFingerScrolled = false
             if tracking {
-                // A second finger turns the gesture into a right click / scroll.
+                // A second finger turns the gesture into a right click / scroll, so
+                // the left button the first finger pressed has to be released here;
+                // otherwise it stays held and the engine sees left+right together.
                 tracking = false
+                game_fb_pointer_button(game, 0, 0)
             }
             return
         }
