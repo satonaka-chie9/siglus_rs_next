@@ -169,7 +169,7 @@ struct StageState {
     objects: HashMap<usize, ObjectState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GfxRuntime {
     /// Current logical layer number selected by named commands (LAYER/LAYER_SET).
     /// Used as a default for CHR/object operations when scripts omit an explicit layer.

@@ -396,6 +396,8 @@ struct VmResumePoint<'a> {
     current_scene_name: Option<String>,
     current_line_no: i32,
     globals: runtime::globals::GlobalState,
+    layers: crate::layer::LayerManager,
+    gfx: runtime::graphics::GfxRuntime,
 }
 
 pub struct SceneVm<'a> {
@@ -3994,10 +3996,34 @@ impl<'a> SceneVm<'a> {
             current_scene_name: self.current_scene_name.clone(),
             current_line_no: self.current_line_no,
             globals: self.ctx.globals.clone(),
+            layers: self.ctx.layers.clone(),
+            gfx: self.ctx.gfx.clone(),
         }
     }
 
     fn restore_resume_point(&mut self, point: VmResumePoint<'a>) {
+        // A syscom menu (CANCEL/SAVE/LOAD/CONFIG) runs as an EXCALL farcall in
+        // its own stage forms.  RETURN_TO_SEL is consumed while that farcall is
+        // still mid-script, so its exit code never runs and its projections and
+        // layer sprites would keep painting the menu over the restored story.
+        // Release every stage form the snapshot does not know about (this also
+        // resets the ctx-side focus/UI projections), then restore the render
+        // backend captured with the snapshot.  GfxRuntime caches the
+        // (layer_id, sprite_id) binding of every OBJECT slot, so restoring the
+        // layer table without it leaves menu slots bound to sprites the
+        // restored table no longer owns.
+        let mut orphan_forms: Vec<u32> = self
+            .ctx
+            .globals
+            .stage_forms
+            .keys()
+            .filter(|form_id| !point.globals.stage_forms.contains_key(*form_id))
+            .copied()
+            .collect();
+        orphan_forms.sort_unstable();
+        for form_id in orphan_forms {
+            runtime::forms::stage::free_stage_form(&mut self.ctx, form_id);
+        }
         self.stream = point.stream;
         self.user_cmd_names = point.user_cmd_names;
         self.call_cmd_names = point.call_cmd_names;
@@ -4019,6 +4045,8 @@ impl<'a> SceneVm<'a> {
         restored_globals.syscom.fallback_origin = None;
         restored_globals.syscom.msg_back_open = false;
         self.ctx.globals = restored_globals;
+        self.ctx.layers = point.layers;
+        self.ctx.gfx = point.gfx;
         self.ctx.current_scene_no = self.current_scene_no.map(|v| v as i64);
         self.ctx.current_scene_name = self.current_scene_name.clone();
         self.ctx.current_line_no = self.current_line_no as i64;
@@ -16375,6 +16403,144 @@ mod selbtn_return_to_sel_tests {
             "BACK must re-display the choice menu, not resume past the selection"
         );
         assert!(vm.is_blocked(), "restored menu must keep the script blocked");
+    }
+
+    #[test]
+    fn return_to_sel_frees_syscom_stage_forms_created_after_the_snapshot() {
+        use crate::runtime::globals::StageFormState;
+
+        let mut vm = vm_with_open_choices();
+        // The tick right after the SELBTN dispatch snapshots the open menu;
+        // everything created below happens "after" the sel point.
+        vm.tick_frame().expect("tick");
+
+        // Simulate what a syscom farcall leaves behind: its EXCALL stage form
+        // is live and owns a layer full of menu sprites (the black background
+        // that kept painting over the restored story).
+        let menu_form: u32 = 16433; // 49 ^ 0x4000: EXCALL-namespace stage form
+        let layer_id = vm.ctx.layers.create_layer();
+        {
+            let mut form = StageFormState::default();
+            for stage in [1i64, 2, 3] {
+                form.rect_layers.insert(stage, layer_id);
+            }
+            vm.ctx.globals.stage_forms.insert(menu_form, Box::new(form));
+        }
+        {
+            let layer = vm.ctx.layers.layer_mut(layer_id).expect("menu layer");
+            for _ in 0..3 {
+                layer.create_sprite();
+            }
+            for sid in 0..3 {
+                layer.sprite_mut(sid).expect("menu sprite").visible = true;
+            }
+        }
+        assert!(vm.ctx.layers.layer(layer_id).unwrap().sprite(0).unwrap().visible);
+
+        vm.ctx.request_sel_point_with_result(0);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "decide must commit a sel point");
+
+        assert!(vm.restore_last_sel_point(), "BACK must find the sel point");
+        assert!(
+            !vm.ctx.globals.stage_forms.contains_key(&menu_form),
+            "BACK must not keep the syscom stage form in globals"
+        );
+        assert!(
+            vm.ctx.layers.layer(layer_id).map_or(true, |layer| layer
+                .sprite(0)
+                .map_or(true, |sprite| !sprite.visible)),
+            "BACK must release the syscom menu sprites from the layer backend"
+        );
+    }
+
+    #[test]
+    fn return_to_sel_restores_layer_sprites_mutated_after_the_snapshot() {
+        let mut vm = vm_with_open_choices();
+        // A story layer that exists (and is visible) at snapshot time.
+        let layer_id = vm.ctx.layers.create_layer();
+        {
+            let layer = vm.ctx.layers.layer_mut(layer_id).expect("story layer");
+            layer.create_sprite();
+            let sprite = layer.sprite_mut(0).expect("story sprite");
+            sprite.visible = true;
+            sprite.alpha = 123;
+        }
+        // The tick right after the SELBTN dispatch snapshots layers + globals.
+        vm.tick_frame().expect("tick");
+
+        // The "return to selection?" confirmation dialog reuses that very
+        // story sprite for its dim background and adds new glyphs on top.
+        {
+            let layer = vm.ctx.layers.layer_mut(layer_id).expect("story layer");
+            let sprite = layer.sprite_mut(0).expect("dialog dim sprite");
+            sprite.alpha = 7;
+            layer.create_sprite();
+            layer.sprite_mut(1).expect("dialog glyph").visible = true;
+        }
+
+        vm.ctx.request_sel_point_with_result(0);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "decide must commit a sel point");
+
+        assert!(vm.restore_last_sel_point(), "BACK must find the sel point");
+        let layer = vm.ctx.layers.layer(layer_id).expect("restored layer");
+        let sprite = layer.sprite(0).expect("restored story sprite");
+        assert_eq!(sprite.alpha, 123, "sprite props must match the snapshot");
+        assert!(
+            layer.sprite(1).is_none(),
+            "sprites created after the snapshot must be gone after BACK"
+        );
+    }
+
+    #[test]
+    fn return_to_sel_restores_gfx_object_bindings_with_the_layer_snapshot() {
+        let mut vm = vm_with_open_choices();
+        // The tick right after the SELBTN dispatch snapshots gfx + layers.
+        vm.tick_frame().expect("tick");
+
+        // A syscom menu stage form binds its own high OBJECT slots.  Those
+        // bindings name sprites that only exist in the post-snapshot layers.
+        let slot = 100060i64;
+        let _ = vm
+            .ctx
+            .gfx
+            .object_create(&mut vm.ctx.images, &mut vm.ctx.layers, 1, slot, "bg_kuro", 1, 0, 0, 0);
+        let (layer_id, sprite_id) = vm
+            .ctx
+            .gfx
+            .object_sprite_binding(1, slot)
+            .expect("menu object binding");
+        assert!(
+            vm.ctx
+                .layers
+                .layer(layer_id)
+                .and_then(|layer| layer.sprite(sprite_id))
+                .is_some(),
+            "the menu sprite must exist before BACK"
+        );
+
+        vm.ctx.request_sel_point_with_result(0);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "decide must commit a sel point");
+
+        assert!(vm.restore_last_sel_point(), "BACK must find the sel point");
+        assert!(
+            vm.ctx.gfx.object_sprite_binding(1, slot).is_none(),
+            "BACK must drop gfx bindings the snapshot never had"
+        );
+
+        // Re-opening the menu re-binds into the restored layer table instead of
+        // resolving the stale (layer_id, sprite_id) pair.
+        let err = vm
+            .ctx
+            .gfx
+            .object_create(&mut vm.ctx.images, &mut vm.ctx.layers, 1, slot, "bg_kuro", 1, 0, 0, 0)
+            .expect_err("bg_kuro is not in this empty project");
+        assert!(
+            !format!("{err:#}").contains("sprite not found"),
+            "rebound menu slot must reach the image loader, not a stale binding: {err:#}"
+        );
     }
 
     #[test]

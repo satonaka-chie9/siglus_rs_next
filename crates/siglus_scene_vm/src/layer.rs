@@ -558,7 +558,7 @@ fn unpack_sprite_order(order: i32) -> (i32, i32) {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LayerManager {
     bg: Sprite,
     layers: Vec<Layer>,
@@ -651,6 +651,13 @@ impl LayerManager {
         self.bg.blend = SpriteBlend::Normal;
         self.bg.dst_clip = None;
         self.bg.src_clip = None;
+    }
+
+    pub fn bg_debug_summary(&self) -> String {
+        format!(
+            "bg vis={} a={} tr={} img={:?}",
+            self.bg.visible, self.bg.alpha, self.bg.tr, self.bg.image_id
+        )
     }
 
     pub fn clear_bg(&mut self) {

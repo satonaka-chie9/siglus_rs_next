@@ -89,5 +89,9 @@ name = "vm_replay"
 required-features = ["virtual-clock"]
 
 [[example]]
+name = "back_to_sel_repro"
+required-features = ["virtual-clock"]
+
+[[example]]
 name = "saveload_probe"
 required-features = ["virtual-clock"]

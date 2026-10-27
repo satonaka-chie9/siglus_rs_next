@@ -122,6 +122,103 @@ struct ScheduledScriptStep {
     step: ScriptStep,
 }
 
+/// `SG_BACK_DEBUG=1` dumps the render-side state around a RETURN_TO_SEL
+/// restore so the post-BACK black screen can be diagnosed on real hardware.
+fn back_debug_dump(vm: &mut SceneVm<'_>, tag: &str) {
+    if std::env::var_os("SG_BACK_DEBUG").is_none() {
+        return;
+    }
+    let blocked = vm.is_blocked();
+    let ctx = &vm.ctx;
+    let mut forms: Vec<u32> = ctx.globals.stage_forms.keys().copied().collect();
+    forms.sort_unstable();
+    let list = ctx.layers.render_list();
+    eprintln!(
+        "[BACK_DEBUG][{tag}] scene={:?} line={} blocked={} selbtn(started={} appear={} result={} decide={}) menu_open={} forms={forms:?} excall(flag={} ready={} pending_free={}) wipe={}",
+        vm.current_scene_name(),
+        vm.current_line_no(),
+        blocked,
+        ctx.globals.selbtn.started,
+        ctx.globals.selbtn.appear_flag,
+        ctx.globals.selbtn.result,
+        ctx.globals.selbtn.decide_sel_no,
+        ctx.globals.syscom.menu_open,
+        ctx.excall_state.ex_call_flag,
+        ctx.excall_state.ready,
+        ctx.excall_state.pending_free,
+        ctx.globals.wipe.as_ref().map(|w| format!("type={} progress={:.2}", w.wipe_type, w.progress())).unwrap_or_else(|| "none".to_string()),
+    );
+    eprintln!(
+        "[BACK_DEBUG][{tag}] layers: {} raw_sprites={}",
+        ctx.layers.bg_debug_summary(),
+        list.len()
+    );
+    let frame = vm.ctx.render_frame_with_effects();
+    let flat = frame.debug_flatten();
+    eprintln!(
+        "[BACK_DEBUG][{tag}] submitted: sprites={} wipe={}",
+        frame.submitted_sprite_count(),
+        frame.wipe.is_some(),
+    );
+    let mut by_order: Vec<&siglus_scene_vm::layer::RenderSprite> = flat.iter().collect();
+    by_order.sort_by_key(|rs| (rs.sorter_layer, rs.sorter_order));
+    for rs in by_order.iter().rev().take(15) {
+        eprintln!(
+            "[BACK_DEBUG][{tag}]   sub l{:?}/s{:?} form={:?} order={}/{} vis={} a={} tr={} xy=({},{}) img={:?}",
+            rs.layer_id,
+            rs.sprite_id,
+            rs.stage_form_id,
+            rs.sorter_order,
+            rs.sorter_layer,
+            rs.sprite.visible,
+            rs.sprite.alpha,
+            rs.sprite.tr,
+            rs.sprite.x,
+            rs.sprite.y,
+            rs.sprite.image_id,
+        );
+    }
+    eprintln!("[BACK_DEBUG][{tag}]   submitted_total={}", flat.len());
+    if std::env::var_os("SG_BACK_DEBUG_PNG").is_some() {
+        let tag_slug = if tag.starts_with("pre") { "pre" } else { "post" };
+        let path = std::path::PathBuf::from(format!(
+            "/tmp/back_debug_{tag_slug}_{}.png",
+            vm.ctx.globals.render_frame
+        ));
+        match vm.ctx.capture_frame_rgba() {
+            Ok(img) => {
+                let bright = img
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| (px[0] as u32 + px[1] as u32 + px[2] as u32) / 3 > 12)
+                    .count();
+                let total = (img.width as usize) * (img.height as usize);
+                eprintln!(
+                    "[BACK_DEBUG][{tag}] capture: {}x{} bright_px={bright}/{} ({:.1}%)",
+                    img.width,
+                    img.height,
+                    total,
+                    bright as f64 * 100.0 / total.max(1) as f64
+                );
+                if let Err(err) = image::save_buffer(
+                    &path,
+                    &img.rgba,
+                    img.width,
+                    img.height,
+                    image::ColorType::Rgba8,
+                ) {
+                    eprintln!("[BACK_DEBUG][{tag}] capture png failed: {err}");
+                } else {
+                    eprintln!("[BACK_DEBUG][{tag}] capture png: {}", path.display());
+                }
+            }
+            Err(err) => eprintln!("[BACK_DEBUG][{tag}] capture failed: {err:#}"),
+        }
+    }
+}
+
 fn parse_script_input(raw: &str) -> Vec<ScheduledScriptStep> {
     fn parse_step(parts: &[&str]) -> Option<ScriptStep> {
         let point = |i: usize| -> Option<(i32, i32)> {
@@ -2223,10 +2320,12 @@ impl App {
                 let Some(vm) = self.vm.as_mut() else {
                     return Ok(false);
                 };
+                back_debug_dump(vm, "pre-restore");
                 if vm.restore_last_sel_point() {
                     self.flow.stack.clear();
                     self.flow.push(ProcType::GameTimerStart, 0);
                     self.flow.push(ProcType::Script, 0);
+                    back_debug_dump(vm, "post-restore");
                     Ok(true)
                 } else {
                     vm.ctx.unknown.record_note(
