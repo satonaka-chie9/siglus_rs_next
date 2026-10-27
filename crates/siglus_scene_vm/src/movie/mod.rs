@@ -612,6 +612,12 @@ impl MovieManager {
         self.play(file_name, false, false)
     }
 
+    /// Probe an OMV header for width/height/duration.
+    ///
+    /// OBJECT.CREATE_MOVIE and OBJECT.CHANGE_FILE call this only to read metadata;
+    /// nothing is being presented, so it must not publish `current`.  Recording a
+    /// probe as the current movie made movie-only state queries treat every later
+    /// frame as "a movie is playing".
     pub fn prepare_omv(&mut self, file_name: &str) -> Result<MovieInfo> {
         let path = crate::resource::find_omv_path_with_append_dir(
             &self.project_dir,
@@ -636,7 +642,6 @@ impl MovieManager {
                 .then_some(header.packet_count_hint as usize),
             audio_duration_ms: None,
         };
-        self.current = Some(info.clone());
         Ok(info)
     }
 

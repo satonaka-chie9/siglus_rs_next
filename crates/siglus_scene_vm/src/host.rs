@@ -879,6 +879,9 @@ impl SiglusHost {
             SyscomPendingProcKind::ReturnToSel => {
                 if self.vm.restore_last_sel_point() {
                     self.flow.stack.clear();
+                    // Restoring a SELPOINT abandons the menu farcall, so the waits
+                    // it suspended can never be paired with a restore again.
+                    self.syscom_suspended_waits.clear();
                     self.flow.push(ProcType::GameTimerStart, 0);
                     self.flow.push(ProcType::Script, 0);
                     Ok(true)
@@ -942,6 +945,7 @@ impl SiglusHost {
             SyscomPendingProcKind::BacklogLoad => {
                 if self.vm.restore_last_sel_point_in_place() {
                     self.flow.stack.clear();
+                    self.syscom_suspended_waits.clear();
                     self.flow.push(ProcType::GameTimerStart, 0);
                     self.flow.push(ProcType::Script, 0);
                     Ok(true)

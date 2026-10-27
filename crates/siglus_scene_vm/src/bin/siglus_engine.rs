@@ -2323,6 +2323,9 @@ impl App {
                 back_debug_dump(vm, "pre-restore");
                 if vm.restore_last_sel_point() {
                     self.flow.stack.clear();
+                    // The menu farcall owning these suspended waits is abandoned
+                    // by the restore, so they can never be paired again.
+                    self.syscom_suspended_waits.clear();
                     self.flow.push(ProcType::GameTimerStart, 0);
                     self.flow.push(ProcType::Script, 0);
                     back_debug_dump(vm, "post-restore");

@@ -3867,20 +3867,44 @@ impl CommandContext {
         // Original C++ cancel_call_proc(): right-click/Escape/Z is VK_EX_CANCEL.
         // When the local syscom menu is enabled, it clears read-skip and calls
         // tnm_syscom_open(); tnm_syscom_open() enters CANCEL_SCENE when configured.
-        if self.globals.syscom.syscom_menu_disable {
-            return false;
-        }
-        if self.globals.syscom.msg_back_open || self.globals.syscom.hide_mwnd.onoff {
-            return false;
-        }
-        // Original C++ cancel_call_proc() does not open another cancel/syscom scene
-        // while an EXCALL scene is active.  This is required for syscom scenes such
-        // as CANCEL_SCENE/sys10_qm00: the right-click stock must remain available to
-        // that scene's own script instead of recursively opening CANCEL_SCENE again.
-        if self.excall_state.ex_call_flag {
-            return false;
-        }
-        if self.movie.current().is_some() {
+        // Original C++ cancel_call_proc() does not open another cancel/syscom
+        // scene while an EXCALL scene is active.  This is required for syscom
+        // scenes such as CANCEL_SCENE/sys10_qm00: the right-click stock must
+        // remain available to that scene's own script instead of recursively
+        // opening CANCEL_SCENE again.
+        //
+        // A global MOV owns the screen while it plays, so the cancel stock belongs
+        // to the movie wait instead of the syscom menu.  Read the MOV element state
+        // itself: MovieManager::current() is only a "last opened movie" cache and is
+        // also touched by OBJECT.CREATE_MOVIE metadata probes, which every syscom
+        // button uses.  Gating on that cache disabled right-click permanently after
+        // the first object movie in a game such as 銀色、遥か.
+        let reason = if self.globals.syscom.syscom_menu_disable {
+            Some("syscom_menu_disable")
+        } else if self.globals.syscom.msg_back_open {
+            Some("msg_back_open")
+        } else if self.globals.syscom.hide_mwnd.onoff {
+            Some("hide_mwnd")
+        } else if self.excall_state.ex_call_flag {
+            Some("ex_call_flag")
+        } else if self.globals.mov.playing {
+            Some("movie")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if env_is_set!("SG_PROC_FLOW_TRACE") {
+                eprintln!(
+                    "[SG_PROC_FLOW] cancel_key rejected reason={reason} scene={:?} line={} msg_back_open={} hide_mwnd={} ex_call_flag={} excall_ready={} mov_playing={}",
+                    self.current_scene_name,
+                    self.current_line_no,
+                    self.globals.syscom.msg_back_open,
+                    self.globals.syscom.hide_mwnd.onoff,
+                    self.excall_state.ex_call_flag,
+                    self.excall_state.ready,
+                    self.globals.mov.playing,
+                );
+            }
             return false;
         }
         self.globals.syscom.read_skip.onoff = false;
@@ -4058,6 +4082,12 @@ impl CommandContext {
             );
         }
         self.input.on_mouse_up(b);
+        // The suppress flag is armed by a right mouse-down that landed on an object
+        // button, and it belongs to that press/release pair.  Take it on every right
+        // release, including the ones consumed by the editbox, backlog and choice
+        // paths below, so a stale flag cannot swallow the next system-menu opening.
+        let suppress_right_syscom = matches!(b, input::VmMouseButton::Right)
+            && std::mem::take(&mut self.suppress_next_right_syscom_open);
         if self.finish_editbox_mouse_up(b) {
             return;
         }
@@ -4082,7 +4112,13 @@ impl CommandContext {
             return;
         }
         if right_down_up {
-            if std::mem::take(&mut self.suppress_next_right_syscom_open) {
+            if suppress_right_syscom {
+                if env_is_set!("SG_PROC_FLOW_TRACE") {
+                    eprintln!(
+                        "[SG_PROC_FLOW] cancel_key suppressed by object button scene={:?} line={}",
+                        self.current_scene_name, self.current_line_no
+                    );
+                }
                 return;
             }
             if self.open_syscom_menu_from_cancel_key() {
@@ -17045,6 +17081,101 @@ mod movie_menu_wait_tests {
         ctx.wait.wait_object_movie(form, 1, 0, true, true);
         assert!(!ctx.wait_poll());
         assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(0));
+    }
+
+    fn omv_probe_project(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "siglus-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp project dir");
+        // A 0x58-byte v1.1 OMV header is all the metadata probe reads.
+        let mut header = vec![0u8; 0x58];
+        header[0x00..0x04].copy_from_slice(&(0x58u32).to_le_bytes());
+        header[0x04..0x08].copy_from_slice(&11u32.to_le_bytes());
+        header[0x2c..0x30].copy_from_slice(&640u32.to_le_bytes());
+        header[0x30..0x34].copy_from_slice(&360u32.to_le_bytes());
+        header[0x3c..0x40].copy_from_slice(&(33_333u32).to_le_bytes());
+        std::fs::write(dir.join("probe.omv"), header).expect("write probe omv");
+        dir
+    }
+
+    #[test]
+    fn object_movie_metadata_probe_keeps_the_cancel_key_available() {
+        // OBJECT.CREATE_MOVIE and OBJECT.CHANGE_FILE only ask the movie manager for
+        // a header so they can fill in width/height/duration.  銀色、遥か builds its
+        // syscom buttons that way, and treating the probe as playback made
+        // cancel_call_proc() reject every later right-click, so the system menu
+        // silently stopped working partway through the game.
+        let project = omv_probe_project("omv-probe-cancel-key");
+        let mut ctx = CommandContext::new(project.clone());
+        let probed = ctx
+            .movie
+            .prepare_omv(project.join("probe.omv").to_str().expect("utf-8 path"));
+        assert!(probed.is_ok(), "probe failed: {:#}", probed.unwrap_err());
+        assert_eq!(probed.expect("probed info").width, Some(640));
+        assert!(
+            ctx.movie.current().is_none(),
+            "a header probe must not become the current movie"
+        );
+
+        assert!(
+            ctx.open_syscom_menu_from_cancel_key(),
+            "right-click must still open the syscom menu after an object movie probe"
+        );
+        assert!(matches!(
+            ctx.globals.syscom.pending_proc,
+            Some(globals::SyscomPendingProc {
+                kind: globals::SyscomPendingProcKind::OpenSyscomMenu,
+                ..
+            })
+        ));
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn global_movie_playback_holds_the_cancel_key() {
+        // The guard still has to cover the case it was written for: MOV owns the
+        // screen while it plays.
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.globals.mov.playing = true;
+        assert!(!ctx.open_syscom_menu_from_cancel_key());
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        ctx.globals.mov.playing = false;
+        assert!(ctx.open_syscom_menu_from_cancel_key());
+    }
+
+    #[test]
+    fn right_release_owned_by_another_handler_does_not_swallow_the_next_menu() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        // A right press that hit an object button arms the suppress flag for that
+        // press/release pair.  When the release belongs to the backlog viewer
+        // instead, the flag still has to be retired with the release.
+        ctx.suppress_next_right_syscom_open = true;
+        ctx.globals.syscom.msg_back_open = true;
+        ctx.on_mouse_down(VmMouseButton::Right);
+        ctx.on_mouse_up(VmMouseButton::Right);
+        assert!(
+            !ctx.suppress_next_right_syscom_open,
+            "the suppress flag must not outlive the release it was armed for"
+        );
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+
+        ctx.globals.syscom.msg_back_open = false;
+        ctx.on_mouse_down(VmMouseButton::Right);
+        ctx.on_mouse_up(VmMouseButton::Right);
+        assert!(
+            matches!(
+                ctx.globals.syscom.pending_proc,
+                Some(globals::SyscomPendingProc {
+                    kind: globals::SyscomPendingProcKind::OpenSyscomMenu,
+                    ..
+                })
+            ),
+            "a retired suppress flag must not block a later system menu"
+        );
     }
 }
 

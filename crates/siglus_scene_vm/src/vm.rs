@@ -4072,6 +4072,12 @@ impl<'a> SceneVm<'a> {
         self.ctx.globals = restored_globals;
         self.ctx.layers = point.layers;
         self.ctx.gfx = point.gfx;
+        // The menu farcall that owned the EXCALL state is abandoned by this
+        // restore, exactly like a load from the save menu: its exit code never
+        // runs, so EXCALL.FREE cannot clear the flags.  Leaving ex_call_flag set
+        // made cancel_call_proc() reject every later right-click, which looks
+        // like the system menu "stopping working" partway through a game.
+        self.ctx.excall_state = runtime::ExcallCompatState::default();
         self.ctx.current_scene_no = self.current_scene_no.map(|v| v as i64);
         self.ctx.current_scene_name = self.current_scene_name.clone();
         self.ctx.current_line_no = self.current_line_no as i64;
@@ -16635,6 +16641,30 @@ mod selbtn_return_to_sel_tests {
                 .sprite(0)
                 .map_or(true, |sprite| !sprite.visible)),
             "BACK must release the syscom menu sprites from the layer backend"
+        );
+    }
+
+    #[test]
+    fn return_to_sel_clears_the_abandoned_syscom_excall_state() {
+        let mut vm = vm_with_open_choices();
+        vm.tick_frame().expect("tick");
+        vm.ctx.request_sel_point_with_result(0);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "decide must commit a sel point");
+
+        // RETURN_TO_SEL is picked from the syscom menu, which runs as an EXCALL
+        // farcall over the very scene the restore abandons.
+        vm.ctx.excall_state.ex_call_flag = true;
+        vm.ctx.excall_state.ready = true;
+
+        assert!(vm.restore_last_sel_point(), "BACK must find the sel point");
+
+        // EXCALL.FREE cannot run for a snapshot restore, so the flags have to be
+        // dropped here.  A leaked ex_call_flag makes cancel_call_proc() reject every
+        // later right-click, i.e. the system menu stops responding mid-game.
+        assert!(
+            !vm.ctx.excall_state.ex_call_flag && !vm.ctx.excall_state.ready,
+            "BACK must not leave the abandoned menu farcall active"
         );
     }
 
