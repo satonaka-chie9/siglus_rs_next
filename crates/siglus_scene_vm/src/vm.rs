@@ -400,6 +400,32 @@ struct VmResumePoint<'a> {
     gfx: runtime::graphics::GfxRuntime,
 }
 
+/// Everything a local save envelope carries besides the two VM streams.
+pub(crate) struct LoadedEnvelopeMeta {
+    save_id: [u16; 7],
+    append_dir: String,
+    append_name: String,
+    title: String,
+    sel_saves: Vec<crate::original_save::OriginalLocalSaveEnvelope>,
+}
+
+/// One step of the "back to the previous choice" history.
+///
+/// `resume` is the live snapshot: while it is present BACK restores this
+/// session's render state exactly. `snapshot` is a pair of local save streams
+/// in the shape the original engine nests as an envelope's `sel_saves`, so
+/// BACK after a load replays the choice through the same path as a load.
+#[derive(Clone)]
+struct SelPointEntry<'a> {
+    resume: Option<VmResumePoint<'a>>,
+    snapshot: Option<crate::original_save::OriginalLocalSaveEnvelope>,
+}
+
+/// Choice generations a history keeps, newest at the top of the stack. The
+/// original engine keeps only the last one; a bounded list lets repeated BACK
+/// walk further into the past.
+const SEL_POINT_DEPTH: usize = 20;
+
 pub struct SceneVm<'a> {
     pub cfg: VmConfig,
     vm_trace_config: VmTraceConfig,
@@ -424,12 +450,12 @@ pub struct SceneVm<'a> {
     scene_user_props: BTreeMap<usize, BTreeMap<u16, UserPropCell>>,
     scene_stack: Vec<SceneExecFrame<'a>>,
     save_point: Option<VmResumePoint<'a>>,
-    sel_point_stack: Vec<VmResumePoint<'a>>,
+    sel_point_stack: Vec<SelPointEntry<'a>>,
     // Resume point captured while a SELBTN choice menu is displayed (the
     // script is blocked mid-command, PC already advanced past the SELBTN
     // call).  RETURN_TO_SEL must replay the command dispatch, not continue
     // past it with the same result, so BACK re-opens the choice list.
-    selbtn_open_point: Option<VmResumePoint<'a>>,
+    selbtn_open_point: Option<SelPointEntry<'a>>,
     selbtn_wait_seen: bool,
     current_scene_no: Option<usize>,
     current_scene_name: Option<String>,
@@ -3676,21 +3702,21 @@ impl<'a> SceneVm<'a> {
             // current post-decide state would resume after the command
             // with the same result and RETURN_TO_SEL would look like a
             // no-op (observed in Summer Pockets).
-            let point = match self.selbtn_open_point.clone() {
-                Some(point) => point,
+            let entry = match self.selbtn_open_point.take() {
+                Some(entry) => entry,
                 None => {
                     // Original decide(): push result, then tnm_set_sel_point().
                     // Keep the live command return path untouched while
                     // storing a resume point whose int stack has the same
                     // observable shape.
                     self.int_stack.push(result);
-                    let point = self.make_resume_point();
+                    let resume = self.make_resume_point();
+                    let entry = self.capture_sel_entry(resume);
                     let _ = self.int_stack.pop();
-                    point
+                    entry
                 }
             };
-            self.sel_point_stack.clear();
-            self.sel_point_stack.push(point);
+            self.push_sel_entry(entry);
         }
 
         let mut work: Vec<FrameActionWork> = Vec::new();
@@ -3966,8 +3992,7 @@ impl<'a> SceneVm<'a> {
         self.scene_stack.clear();
         self.save_point = None;
         self.ctx.local_save_snapshot = None;
-        self.sel_point_stack.clear();
-        self.selbtn_open_point = None;
+        self.clear_sel_points();
         self.selbtn_wait_seen = false;
         self.current_scene_no = Some(scene_no);
         self.current_scene_name = Some(scene_name.to_string());
@@ -4075,7 +4100,8 @@ impl<'a> SceneVm<'a> {
                 // decide before the next tick; that state is no better than
                 // the post-decide fallback in tick_frame.
                 if self.ctx.globals.selbtn.started {
-                    self.selbtn_open_point = Some(self.make_resume_point());
+                    let resume = self.make_resume_point();
+                    self.selbtn_open_point = Some(self.capture_sel_entry(resume));
                 }
             }
         } else {
@@ -4083,11 +4109,152 @@ impl<'a> SceneVm<'a> {
         }
     }
 
+    /// Pair a live resume point with the local save streams of the same state,
+    /// which is what lets the choice survive a save/load round trip. Only
+    /// valid while the live runtime still equals `resume`: the menu-open edge,
+    /// or right after pushing the decide result.
+    fn capture_sel_entry(&mut self, resume: VmResumePoint<'a>) -> SelPointEntry<'a> {
+        let snapshot = crate::original_save::OriginalLocalSaveEnvelope {
+            save_id: self.current_local_save_id(),
+            append_dir: self.ctx.globals.append_dir.clone(),
+            append_name: self.ctx.globals.append_name.clone(),
+            title: self.ctx.globals.syscom.current_save_scene_title.clone(),
+            message: String::new(),
+            full_message: self
+                .ctx
+                .globals
+                .syscom
+                .current_save_full_message
+                .clone(),
+            local_stream: self.build_original_local_stream(),
+            local_ex_stream: self.build_original_local_ex_stream(),
+            sel_saves: Vec::new(),
+        };
+        SelPointEntry {
+            resume: Some(resume),
+            snapshot: Some(snapshot),
+        }
+    }
+
+    /// Record one choice generation. Only the newest entry keeps its live
+    /// snapshot; older choices restore through their streams, which bounds a
+    /// 20-generation history to a single render-state copy.
+    fn push_sel_entry(&mut self, entry: SelPointEntry<'a>) {
+        if entry.snapshot.is_some() {
+            if let Some(previous) = self.sel_point_stack.last_mut()
+                && previous.snapshot.is_some()
+            {
+                previous.resume = None;
+            }
+        }
+        self.sel_point_stack.push(entry);
+        let overflow = self.sel_point_stack.len().saturating_sub(SEL_POINT_DEPTH);
+        if overflow > 0 {
+            self.sel_point_stack.drain(..overflow);
+        }
+        self.sync_sel_save_ids();
+    }
+
+    fn clear_sel_points(&mut self) {
+        self.sel_point_stack.clear();
+        self.selbtn_open_point = None;
+        self.sync_sel_save_ids();
+    }
+
+    /// Mirror the history into `syscom.sel_save_ids`, the tid list the original
+    /// engine keeps at the end of the local stream, newest first.
+    fn sync_sel_save_ids(&mut self) {
+        self.ctx.globals.syscom.sel_save_ids = self
+            .sel_point_stack
+            .iter()
+            .rev()
+            .filter_map(|entry| Some(entry.snapshot.as_ref()?.save_id))
+            .collect();
+    }
+
+    /// The history the way an envelope carries it: selection snapshots newest
+    /// first, so index 0 stays the last choice point for a stock engine.
+    fn sel_save_saves_for_write(&self) -> Vec<crate::original_save::OriginalLocalSaveEnvelope> {
+        self.sel_point_stack
+            .iter()
+            .rev()
+            .filter_map(|entry| entry.snapshot.clone())
+            .collect()
+    }
+
+    /// Rebuild the history from the selection snapshots a loaded file carries,
+    /// oldest first so the newest choice ends up on top of the stack. These
+    /// entries have no live snapshot, so BACK replays them like a load.
+    fn rebuild_sel_points_from_sel_saves(
+        &mut self,
+        sel_saves: &[crate::original_save::OriginalLocalSaveEnvelope],
+    ) {
+        self.sel_point_stack = sel_saves
+            .iter()
+            .take(SEL_POINT_DEPTH)
+            .rev()
+            .map(|snapshot| SelPointEntry {
+                resume: None,
+                snapshot: Some(snapshot.clone()),
+            })
+            .collect();
+        self.sync_sel_save_ids();
+    }
+
+    /// BACK: restore the newest choice generation and consume it, so the next
+    /// BACK walks one generation further into the past.
     pub fn restore_last_sel_point(&mut self) -> bool {
-        let Some(point) = self.sel_point_stack.last().cloned() else {
+        self.restore_sel_point(true)
+    }
+
+    /// Restore the newest choice generation but keep the history.  A backlog
+    /// jump re-enters the same point every time it is picked, so it must not
+    /// burn a generation.
+    pub fn restore_last_sel_point_in_place(&mut self) -> bool {
+        self.restore_sel_point(false)
+    }
+
+    fn restore_sel_point(&mut self, consume: bool) -> bool {
+        let entry = if consume {
+            let Some(entry) = self.sel_point_stack.pop() else {
+                return false;
+            };
+            entry
+        } else {
+            let Some(entry) = self.sel_point_stack.last() else {
+                return false;
+            };
+            entry.clone()
+        };
+        if let Some(resume) = entry.resume {
+            self.restore_resume_point(resume);
+            self.sync_sel_save_ids();
+            return true;
+        }
+        let Some(snapshot) = entry.snapshot else {
             return false;
         };
-        self.restore_resume_point(point);
+        let meta = LoadedEnvelopeMeta {
+            save_id: snapshot.save_id,
+            append_dir: snapshot.append_dir,
+            append_name: snapshot.append_name,
+            title: snapshot.title,
+            sel_saves: snapshot.sel_saves,
+        };
+        // Applying a selection snapshot runs the whole load path, which drops
+        // the history; carry the older generations across and put them back.
+        let remaining = std::mem::take(&mut self.sel_point_stack);
+        let applied = self.apply_local_streams(
+            snapshot.local_stream,
+            snapshot.local_ex_stream,
+            Some(meta),
+        );
+        self.sel_point_stack = remaining;
+        self.sync_sel_save_ids();
+        if let Err(err) = applied {
+            log::error!("[SG_SAVELOAD] back to selection snapshot failed: {err:#}");
+            return false;
+        }
         true
     }
 
@@ -12280,12 +12447,6 @@ impl<'a> SceneVm<'a> {
             save_full_msg: self.ctx.globals.syscom.current_save_full_message.clone(),
             local_stream,
             local_ex_stream,
-            sel_saves: self
-                .ctx
-                .local_save_snapshot
-                .as_ref()
-                .map(|s| s.sel_saves.clone())
-                .unwrap_or_default(),
         };
         self.ctx.local_save_snapshot = Some(snapshot);
     }
@@ -12791,6 +12952,7 @@ impl<'a> SceneVm<'a> {
                 crate::resource::game_file_exists(&path)
             );
         }
+        let sel_saves = self.sel_save_saves_for_write();
         let snapshot = self
             .ctx
             .local_save_snapshot
@@ -12805,7 +12967,7 @@ impl<'a> SceneVm<'a> {
             full_message: snapshot.save_full_msg.clone(),
             local_stream: snapshot.local_stream.clone(),
             local_ex_stream: snapshot.local_ex_stream.clone(),
-            sel_saves: snapshot.sel_saves.clone(),
+            sel_saves,
         };
         if let Err(err) = crate::original_save::write_local_save_file(&path, &slot, &env) {
             if req.kind == RuntimeSaveKind::Normal {
@@ -12886,15 +13048,6 @@ impl<'a> SceneVm<'a> {
                 req.kind, req.index
             );
         }
-        struct LoadedEnvelopeMeta {
-            save_id: [u16; 7],
-            append_dir: String,
-            append_name: String,
-            title: String,
-            message: String,
-            full_message: String,
-            sel_saves: Vec<crate::original_save::OriginalLocalSaveEnvelope>,
-        }
         let (local_stream, local_ex_stream, loaded_meta) = if req.kind == RuntimeSaveKind::Inner {
             let Some(stream) = self
                 .ctx
@@ -12926,12 +13079,23 @@ impl<'a> SceneVm<'a> {
                 append_dir: env.append_dir.clone(),
                 append_name: env.append_name.clone(),
                 title: env.title.clone(),
-                message: env.message.clone(),
-                full_message: env.full_message.clone(),
                 sel_saves: env.sel_saves.clone(),
             };
             (env.local_stream, env.local_ex_stream, Some(meta))
         };
+        self.apply_local_streams(local_stream, local_ex_stream, loaded_meta)
+    }
+
+    /// Restore the runtime from a pair of local save streams: every `load_local`
+    /// step after the file read.  A load request uses it for the slot file, and
+    /// BACK uses it when the target choice only survives as a selection
+    /// snapshot carried by that file.
+    fn apply_local_streams(
+        &mut self,
+        local_stream: Vec<u8>,
+        local_ex_stream: Vec<u8>,
+        loaded_meta: Option<LoadedEnvelopeMeta>,
+    ) -> Result<()> {
         if let Some(meta) = loaded_meta.as_ref() {
             self.ctx
                 .set_active_append(meta.append_dir.clone(), meta.append_name.clone());
@@ -12954,17 +13118,26 @@ impl<'a> SceneVm<'a> {
         // `m_local_save` so the loaded scene can SAVE without first taking another
         // SAVEPOINT. C++ clears save_msg and copies save_full_msg = cur_full_message
         // after load_local; do the same here.
+        // The nested selection snapshots a file carries are its choice history.
+        let mut sel_saves = Vec::new();
         if let Some(meta) = loaded_meta {
+            let LoadedEnvelopeMeta {
+                save_id,
+                append_dir,
+                append_name,
+                title,
+                sel_saves: nested,
+            } = meta;
+            sel_saves = nested;
             self.ctx.local_save_snapshot = Some(crate::runtime::LocalSaveSnapshot {
-                save_id: meta.save_id,
-                append_dir: meta.append_dir,
-                append_name: meta.append_name,
-                save_scene_title: meta.title,
+                save_id,
+                append_dir,
+                append_name,
+                save_scene_title: title,
                 save_msg: String::new(),
                 save_full_msg: self.ctx.globals.syscom.current_save_full_message.clone(),
                 local_stream: local_stream.clone(),
                 local_ex_stream: local_ex_stream.clone(),
-                sel_saves: meta.sel_saves,
             });
             // The header text from the loaded file (which represents the last
             // append'd-message state) takes precedence over what's left in
@@ -12974,11 +13147,11 @@ impl<'a> SceneVm<'a> {
             self.ctx.globals.syscom.current_save_scene_title = snap.save_scene_title.clone();
         }
         if snapshot.scene_name.is_empty() {
+            self.sync_sel_save_ids();
             log::error!(
-                "[SG_SAVELOAD] aborting load (kind={:?} idx={}): saved snapshot has empty scene_name. \
-                 This save file is unusable; please delete it.",
-                req.kind,
-                req.index
+                "[SG_SAVELOAD] aborting load of {} local stream bytes: saved snapshot has an empty \
+                 scene_name. This save file is unusable; please delete it.",
+                local_stream.len()
             );
             return Ok(());
         }
@@ -13017,6 +13190,11 @@ impl<'a> SceneVm<'a> {
         // menu. A local save does not include those global flags, so restore the
         // normal in-game menu defaults before resuming the loaded scene.
         crate::runtime::forms::syscom::initialize_syscom_flags(&mut self.ctx);
+        // The nested selection snapshots are the choice history this file
+        // carries, so BACK walks them after a load just as it does in the
+        // original engine.  The save path rebuilds the list from the stack, so
+        // the snapshot itself does not keep them.
+        self.rebuild_sel_points_from_sel_saves(&sel_saves);
         self.ctx.mark_runtime_load_completed();
         Ok(())
     }
@@ -13542,13 +13720,16 @@ impl<'a> SceneVm<'a> {
                 Ok(true)
             }
             constants::elm_value::GLOBAL_SELPOINT => {
-                let point = self.make_resume_point();
-                self.sel_point_stack.clear();
-                self.sel_point_stack.push(point);
+                let entry = SelPointEntry {
+                    resume: Some(self.make_resume_point()),
+                    snapshot: None,
+                };
+                self.clear_sel_points();
+                self.push_sel_entry(entry);
                 Ok(true)
             }
             constants::elm_value::GLOBAL_CLEAR_SELPOINT => {
-                self.sel_point_stack.clear();
+                self.clear_sel_points();
                 Ok(true)
             }
             constants::elm_value::GLOBAL_CHECK_SELPOINT => {
@@ -13558,8 +13739,11 @@ impl<'a> SceneVm<'a> {
                 Ok(true)
             }
             constants::elm_value::GLOBAL_STACK_SELPOINT => {
-                let point = self.make_resume_point();
-                self.sel_point_stack.push(point);
+                let entry = SelPointEntry {
+                    resume: Some(self.make_resume_point()),
+                    snapshot: None,
+                };
+                self.push_sel_entry(entry);
                 Ok(true)
             }
             constants::elm_value::GLOBAL_DROP_SELPOINT => {
@@ -16553,5 +16737,125 @@ mod selbtn_return_to_sel_tests {
         vm.ctx.request_sel_point_with_result(1);
         vm.tick_frame().expect("tick");
         assert!(vm.has_sel_point(), "fallback sel point must still commit");
+    }
+
+    #[test]
+    fn choice_history_keeps_generations_and_releases_one_per_back() {
+        let mut vm = vm_with_open_choices();
+        for _ in 0..2 {
+            // One menu shown, one decide committed: one generation of history.
+            vm.tick_frame().expect("capture open menu");
+            vm.ctx.request_sel_point_with_result(0);
+            vm.tick_frame().expect("commit decide");
+        }
+        assert_eq!(vm.sel_point_stack.len(), 2, "both choices must be kept");
+        assert!(
+            vm.sel_point_stack[0].resume.is_none(),
+            "only the newest generation keeps a live snapshot"
+        );
+        assert!(vm.sel_point_stack[1].resume.is_some());
+        let older = vm.sel_point_stack[0]
+            .snapshot
+            .as_ref()
+            .expect("older generation streams");
+        assert!(
+            !older.local_stream.is_empty(),
+            "an older generation must be restorable from its local streams"
+        );
+        assert_eq!(
+            vm.ctx.globals.syscom.sel_save_ids.len(),
+            2,
+            "the tid list mirrors the history"
+        );
+        assert_eq!(
+            vm.ctx.globals.syscom.sel_save_ids[0],
+            vm.sel_point_stack[1]
+                .snapshot
+                .as_ref()
+                .expect("newest generation streams")
+                .save_id,
+            "the tid list is newest first, like the original engine"
+        );
+
+        assert!(vm.restore_last_sel_point(), "BACK must take the newest choice");
+        assert_eq!(
+            vm.sel_point_stack.len(),
+            1,
+            "BACK consumes the generation it restored, so a second BACK walks further back"
+        );
+    }
+
+    #[test]
+    fn save_nests_choice_history_and_a_rebuild_walks_it_oldest_first() {
+        let mut vm = vm_with_open_choices();
+        vm.ctx.project_dir = std::env::temp_dir().join(format!(
+            "siglus-sel-history-{}",
+            std::process::id()
+        ));
+        for _ in 0..2 {
+            vm.tick_frame().expect("capture open menu");
+            vm.ctx.request_sel_point_with_result(0);
+            vm.tick_frame().expect("commit decide");
+        }
+        vm.build_local_save_snapshot();
+        vm.perform_runtime_save_request(RuntimeSaveRequest {
+            kind: RuntimeSaveKind::Normal,
+            index: 0,
+        })
+        .expect("save with choice history");
+        let path = vm
+            .runtime_save_file_path(RuntimeSaveKind::Normal, 0)
+            .expect("save path");
+        let (_header, env) =
+            crate::original_save::read_local_save_file(&path).expect("read the save back");
+
+        assert_eq!(
+            env.sel_saves.len(),
+            2,
+            "the save nests every choice generation, like the original engine's own selection save"
+        );
+        assert!(
+            env.sel_saves[0].sel_saves.is_empty(),
+            "nested selection snapshots stay flat, like the original envelope"
+        );
+        assert_eq!(
+            env.sel_saves[0].save_id, vm.ctx.globals.syscom.sel_save_ids[0],
+            "the first nested snapshot is the last choice point"
+        );
+
+        // A load hands those snapshots back as the history.  They carry no live
+        // snapshot, so BACK replays them through the load path.
+        vm.clear_sel_points();
+        vm.rebuild_sel_points_from_sel_saves(&env.sel_saves);
+        assert_eq!(vm.sel_point_stack.len(), 2);
+        assert!(
+            vm.sel_point_stack.iter().all(|entry| entry.resume.is_none()),
+            "history rebuilt from a save has no live snapshot"
+        );
+        assert_eq!(
+            vm.sel_point_stack[1]
+                .snapshot
+                .as_ref()
+                .expect("newest rebuilt generation")
+                .save_id,
+            env.sel_saves[0].save_id,
+            "the newest choice must end up on top of the stack"
+        );
+        assert_eq!(vm.ctx.globals.syscom.sel_save_ids.len(), 2);
+    }
+
+    #[test]
+    fn choice_history_drops_the_oldest_generations_beyond_the_depth_cap() {
+        let mut vm = vm_with_open_choices();
+        for _ in 0..SEL_POINT_DEPTH + 5 {
+            vm.ctx.request_sel_point_with_result(0);
+            vm.tick_frame().expect("commit decide");
+        }
+        assert_eq!(
+            vm.sel_point_stack.len(),
+            SEL_POINT_DEPTH,
+            "the history stays bounded"
+        );
+        assert_eq!(vm.ctx.globals.syscom.sel_save_ids.len(), SEL_POINT_DEPTH);
     }
 }

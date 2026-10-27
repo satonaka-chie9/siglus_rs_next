@@ -375,7 +375,6 @@ pub struct LocalSaveSnapshot {
     pub save_full_msg: String,
     pub local_stream: Vec<u8>,
     pub local_ex_stream: Vec<u8>,
-    pub sel_saves: Vec<crate::original_save::OriginalLocalSaveEnvelope>,
 }
 
 #[derive(Debug, Clone)]

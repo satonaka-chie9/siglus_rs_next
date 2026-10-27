@@ -2338,7 +2338,7 @@ impl App {
                 let Some(vm) = self.vm.as_mut() else {
                     return Ok(false);
                 };
-                if vm.restore_last_sel_point() {
+                if vm.restore_last_sel_point_in_place() {
                     self.flow.stack.clear();
                     self.flow.push(ProcType::GameTimerStart, 0);
                     self.flow.push(ProcType::Script, 0);

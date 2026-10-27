@@ -940,7 +940,7 @@ impl SiglusHost {
                 Ok(true)
             }
             SyscomPendingProcKind::BacklogLoad => {
-                if self.vm.restore_last_sel_point() {
+                if self.vm.restore_last_sel_point_in_place() {
                     self.flow.stack.clear();
                     self.flow.push(ProcType::GameTimerStart, 0);
                     self.flow.push(ProcType::Script, 0);
