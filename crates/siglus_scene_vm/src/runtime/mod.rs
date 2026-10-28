@@ -7193,19 +7193,35 @@ impl CommandContext {
             self.input.on_mouse_down(b);
             return true;
         }
-        self.input.on_mouse_down(b);
         match b {
             input::VmMouseButton::Left => {
-                if let Some(idx) = self.selbtn_hit_index(self.input.mouse_x, self.input.mouse_y) {
-                    self.globals.selbtn.cursor = idx;
-                    self.globals.selbtn.pressed_index = Some(idx);
-                    self.globals.selbtn.pressed_inside = true;
-                    self.sync_selbtn_item_selection();
-                }
+                let hit = self.selbtn_hit_index(self.input.mouse_x, self.input.mouse_y);
+                let Some(idx) = hit else {
+                    // The press missed every choice.  The original button manager
+                    // hit-tests the selector's own btnselitem objects exactly like
+                    // the rest of the stage objects, so a click that is not on a
+                    // choice still belongs to whatever is underneath it: the
+                    // persistent save / load / config bar.  Claiming every press
+                    // while a selector was on screen made that bar dead on the
+                    // selection screen, where the stock Windows engine keeps it
+                    // clickable (Summer Pockets).  Leave the press to the ordinary
+                    // dispatch, which also records it in the input state.
+                    return false;
+                };
+                self.input.on_mouse_down(b);
+                self.globals.selbtn.cursor = idx;
+                self.globals.selbtn.pressed_index = Some(idx);
+                self.globals.selbtn.pressed_inside = true;
+                self.sync_selbtn_item_selection();
                 true
             }
-            input::VmMouseButton::Right => true,
-            _ => true,
+            // Every other button (right included) keeps the press: its release
+            // either cancels a cancel-enabled choice or falls through to the
+            // stock system-menu handler.
+            _ => {
+                self.input.on_mouse_down(b);
+                true
+            }
         }
     }
 
@@ -7219,6 +7235,13 @@ impl CommandContext {
         }
         match b {
             input::VmMouseButton::Left => {
+                // The release only pairs with a press the selector took.  When
+                // `handle_selbtn_mouse_down()` handed the press to the ordinary
+                // button dispatch, the release has to go back there as well or
+                // the save / load / config buttons never complete a push.
+                if self.globals.selbtn.pressed_index.is_none() {
+                    return false;
+                }
                 let pressed = self.globals.selbtn.pressed_index.take();
                 let inside = std::mem::take(&mut self.globals.selbtn.pressed_inside);
                 let released = self.selbtn_hit_index(self.input.mouse_x, self.input.mouse_y);
@@ -7230,13 +7253,23 @@ impl CommandContext {
                 true
             }
             input::VmMouseButton::Right => {
+                // Only a selector that registered a cancel owns the right-click
+                // stock: there the release cancels the choice.  A normal story
+                // choice (Summer Pockets, 銀色、遥か) must let the release fall
+                // through to the generic handler so cancel_call_proc() opens the
+                // syscom menu, which is how the stock Windows engine behaves on
+                // the selection screen: saving, loading and configuring while the
+                // choices are on screen is expected to work.  The MWND keyword
+                // selection already routes exactly this way, consuming the right
+                // release only when `cancel_enable` fires.
                 if self.selbtn_accepts_input()
                     && self.globals.selbtn.cancel_enable
                     && self.input.vk_down_up_stock(0x02)
                 {
                     self.finish_selbtn(-1);
+                    return true;
                 }
-                true
+                false
             }
             _ => true,
         }
@@ -17418,5 +17451,212 @@ mod emote_continuous_frame_tests {
             .emote
             .clear_runtime();
         assert!(!ctx.needs_continuous_frame());
+    }
+}
+
+#[cfg(test)]
+mod selection_screen_ui_input_tests {
+    use super::*;
+    use crate::runtime::input::VmMouseButton;
+
+    /// A persistent syscom bar button (save / load / config) registered as an
+    /// ordinary stage OBJECT on the normal stage form, at `(x, y)` with size
+    /// `(w, h)`.  Returns the click point at its centre.
+    fn ui_button(
+        ctx: &mut CommandContext,
+        x: i64,
+        y: i64,
+        w: u32,
+        h: u32,
+        sys_type: i64,
+    ) -> (i32, i32) {
+        let layer = ctx.layers.create_layer();
+        let sprite_id = ctx
+            .layers
+            .layer_mut(layer)
+            .expect("layer")
+            .create_sprite();
+        let image = ctx.images.insert_image(RgbaImage {
+            width: w,
+            height: h,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![255u8; (w as usize * h as usize * 4)],
+        });
+        {
+            let sprite = ctx
+                .layers
+                .layer_mut(layer)
+                .expect("layer")
+                .sprite_mut(sprite_id)
+                .expect("sprite");
+            sprite.image_id = Some(image);
+            sprite.visible = true;
+            sprite.tr = 255;
+        }
+        let mut button = globals::ObjectState::default();
+        button.used = true;
+        button.file_name = Some("syscom_bar".to_string());
+        button.backend = globals::ObjectBackend::Rect {
+            layer_id: layer,
+            sprite_id,
+            width: w,
+            height: h,
+        };
+        button.button.enabled = true;
+        button.button.action_no = 0;
+        button.button.sys_type = sys_type;
+        button.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
+        button.set_int_prop(&ctx.ids, ctx.ids.obj_x, x);
+        button.set_int_prop(&ctx.ids, ctx.ids.obj_y, y);
+        let form = ctx.active_button_stage_form_id().expect("normal stage form");
+        ctx.globals
+            .stage_forms
+            .entry(form)
+            .or_default()
+            .object_lists
+            .insert(0, vec![button]);
+        (
+            (x + w as i64 / 2) as i32,
+            (y + h as i64 / 2) as i32,
+        )
+    }
+
+    /// A story choice menu with one item near the middle of the screen.
+    fn open_choice_menu(ctx: &mut CommandContext) {
+        let mut sel = globals::BtnSelectRuntimeState::default();
+        sel.started = true;
+        sel.appear_flag = true;
+        sel.sync_type = 0;
+        sel.processing_flag_0 = true;
+        sel.processing_flag_1 = true;
+        sel.processing_flag_2 = true;
+        sel.choices = vec![globals::BtnSelectChoiceState {
+            pos: (300, 300),
+            size: (400, 60),
+            item_type: 1,
+            text: "choice0".to_string(),
+            ..Default::default()
+        }];
+        ctx.globals.selbtn = sel;
+        ctx.wait.wait_selbtn();
+        assert!(ctx.wait_poll(), "the selection must hold the script");
+    }
+
+    fn bar_ctx() -> CommandContext {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.globals.syscom.save_feature.enable = true;
+        ctx.globals.syscom.save_feature.exist = true;
+        ctx.globals.syscom.load_feature.enable = true;
+        ctx.globals.syscom.load_feature.exist = true;
+        ctx
+    }
+
+    #[test]
+    fn the_save_button_still_opens_while_the_choices_are_on_screen() {
+        // Summer Pockets keeps its save / load / config bar visible during a
+        // story choice, and the stock Windows engine still opens the menus from
+        // it.  The selector used to claim every left press just because it was
+        // on screen, so those buttons stopped answering.
+        let mut ctx = bar_ctx();
+        let (x, y) = ui_button(&mut ctx, 1000, 640, 220, 60, TNM_SYSCOM_TYPE_SAVE);
+        open_choice_menu(&mut ctx);
+
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.input.next_frame();
+        ctx.on_mouse_up(VmMouseButton::Left);
+
+        assert!(
+            ctx.globals.selbtn.started,
+            "a click outside the choices must not decide the selection"
+        );
+        assert!(
+            ctx.globals.pending_button_actions.iter().any(|action| {
+                matches!(
+                    action.kind,
+                    globals::PendingButtonActionKind::Syscom {
+                        sys_type: TNM_SYSCOM_TYPE_SAVE,
+                        ..
+                    }
+                )
+            }),
+            "the save button must still receive its click, got {:?}",
+            ctx.globals.pending_button_actions
+        );
+    }
+
+    #[test]
+    fn clicking_a_choice_still_decides_it() {
+        let mut ctx = bar_ctx();
+        ui_button(&mut ctx, 1000, 640, 220, 60, TNM_SYSCOM_TYPE_SAVE);
+        open_choice_menu(&mut ctx);
+
+        ctx.on_mouse_move(400, 330);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.input.next_frame();
+        ctx.on_mouse_up(VmMouseButton::Left);
+
+        assert_eq!(ctx.globals.selbtn.result, 0);
+        assert!(
+            !ctx.globals.selbtn.started,
+            "pressing and releasing on a choice must decide it"
+        );
+        assert!(
+            ctx.globals.pending_button_actions.is_empty(),
+            "a choice click must not reach the bar underneath it"
+        );
+    }
+
+    #[test]
+    fn a_right_click_over_a_choice_opens_the_system_menu() {
+        // Only a selector that registered a cancel owns the right-click stock;
+        // an ordinary story choice leaves it to cancel_call_proc(), which opens
+        // CANCEL_SCENE so the player can reach save / load / config.
+        let mut ctx = bar_ctx();
+        open_choice_menu(&mut ctx);
+
+        ctx.on_mouse_move(60, 60);
+        ctx.on_mouse_down(VmMouseButton::Right);
+        ctx.input.next_frame();
+        ctx.on_mouse_up(VmMouseButton::Right);
+
+        assert!(
+            matches!(
+                ctx.globals.syscom.pending_proc,
+                Some(globals::SyscomPendingProc {
+                    kind: globals::SyscomPendingProcKind::OpenSyscomMenu,
+                    ..
+                })
+            ),
+            "right-click must open the syscom menu over the choice, got {:?}",
+            ctx.globals.syscom.pending_proc
+        );
+        assert!(
+            ctx.globals.selbtn.started,
+            "opening the menu must not answer the choice"
+        );
+    }
+
+    #[test]
+    fn a_cancelable_choice_keeps_ownership_of_the_right_click() {
+        let mut ctx = bar_ctx();
+        open_choice_menu(&mut ctx);
+        ctx.globals.selbtn.cancel_enable = true;
+
+        ctx.on_mouse_move(60, 60);
+        ctx.on_mouse_down(VmMouseButton::Right);
+        ctx.input.next_frame();
+        ctx.on_mouse_up(VmMouseButton::Right);
+
+        assert_eq!(
+            ctx.globals.selbtn.decide_sel_no,
+            -1,
+            "a cancel-enabled selector cancels on right-click"
+        );
+        assert!(
+            ctx.globals.syscom.pending_proc.is_none(),
+            "the cancel must consume the right-click, not open the menu"
+        );
     }
 }
