@@ -376,9 +376,13 @@ pub unsafe extern "C" fn siglus_android_touch(
     host.touch(phase, vm_x, vm_y);
 }
 
-/// Right-button click (down+up pair) at SurfaceView pixels, used by the
-/// Android two-finger tap gesture. The VM maps the right button to its
-/// cancel/menu behaviour, same as a desktop right click.
+/// Right-button click (down+up pair) at SurfaceView pixels.
+///
+/// Kept for callers that want one atomic click, but the game UI no longer uses
+/// it: a press and a release delivered inside one pump interval is a single,
+/// invisible event for the engine, which samples its input once per pump. The
+/// two-finger tap now goes through [`siglus_android_right_button`] instead, so
+/// the Android gesture matches a desktop right click the way iOS already does.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_android_right_click(handle: *mut c_void, x_px: f64, y_px: f64) {
     if handle.is_null() {
@@ -407,6 +411,31 @@ pub unsafe extern "C" fn siglus_android_right_click(handle: *mut c_void, x_px: f
     host.mouse_move(vm_x, vm_y);
     host.mouse_down(VmMouseButton::Right);
     host.mouse_up(VmMouseButton::Right);
+}
+
+/// Right-button edge at the position the pointer was last moved to, used by the
+/// Android two-finger tap gesture. `pressed` is 1 for the down edge and 0 for
+/// the up edge.
+///
+/// The Java host delivers the two edges in separate pump intervals on purpose
+/// (it holds the button for ~120 ms), which is what a desktop right click does
+/// and what the engine needs: it samples its input once per pump, so a press
+/// that the script never got to see cannot be completed by a later release. The
+/// VM maps the right button to its cancel / system-menu behaviour.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_right_button(handle: *mut c_void, pressed: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    if sg_input_trace() {
+        log::warn!("[SG_INPUT_DEBUG] right_button pressed={pressed}");
+    }
+    if pressed != 0 {
+        host.mouse_down(VmMouseButton::Right);
+    } else {
+        host.mouse_up(VmMouseButton::Right);
+    }
 }
 
 /// Mouse-wheel notch from the Android two-finger swipe gesture.

@@ -33,6 +33,7 @@ using resize_fn_t = void (*)(void* handle, uint32_t w_px, uint32_t h_px);
 using set_surface_fn_t = int32_t (*)(void* handle, void* native_window_ptr, uint32_t w_px, uint32_t h_px);
 using touch_fn_t = void (*)(void* handle, int32_t phase, double x_px, double y_px);
 using right_click_fn_t = void (*)(void* handle, double x_px, double y_px);
+using right_button_fn_t = void (*)(void* handle, int32_t pressed);
 using wheel_fn_t = void (*)(void* handle, int32_t delta_y);
 using key_fn_t = void (*)(void* handle, int32_t key_code);
 using destroy_fn_t = void (*)(void* handle);
@@ -50,6 +51,7 @@ struct Api {
     set_surface_fn_t set_surface = nullptr;
     touch_fn_t touch = nullptr;
     right_click_fn_t right_click = nullptr;
+    right_button_fn_t right_button = nullptr;
     wheel_fn_t wheel = nullptr;
     key_fn_t key_down = nullptr;
     key_fn_t key_up = nullptr;
@@ -100,6 +102,7 @@ static void load_api_or_log() {
         g_api.set_surface = reinterpret_cast<set_surface_fn_t>(load_symbol("siglus_android_set_surface"));
         g_api.touch = reinterpret_cast<touch_fn_t>(load_symbol("siglus_android_touch"));
         g_api.right_click = reinterpret_cast<right_click_fn_t>(load_symbol("siglus_android_right_click"));
+        g_api.right_button = reinterpret_cast<right_button_fn_t>(load_symbol("siglus_android_right_button"));
         g_api.wheel = reinterpret_cast<wheel_fn_t>(load_symbol("siglus_android_wheel"));
         g_api.key_down = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_down"));
         g_api.key_up = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_up"));
@@ -123,6 +126,9 @@ static void load_api_or_log() {
         }
         if (!g_api.right_click || !g_api.wheel) {
             LOGW("siglus_android_right_click / siglus_android_wheel are missing; multi-touch gestures disabled");
+        }
+        if (!g_api.right_button) {
+            LOGW("siglus_android_right_button is missing; the two-finger tap cannot open the system menu");
         }
         if (!g_api.set_audio_paused) {
             LOGW("siglus_android_set_audio_paused is missing; sound keeps playing in the background");
@@ -473,6 +479,15 @@ Java_com_chino_siglus_NativeSiglus_rightClick(JNIEnv*, jclass, jlong handle, jdo
     }
     g_api.right_click(reinterpret_cast<void*>(handle),
                       static_cast<double>(x_px), static_cast<double>(y_px));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_rightButton(JNIEnv*, jclass, jlong handle, jboolean pressed) {
+    load_api_or_log();
+    if (!g_api.right_button || handle == 0) {
+        return;
+    }
+    g_api.right_button(reinterpret_cast<void*>(handle), pressed ? 1 : 0);
 }
 
 extern "C" JNIEXPORT void JNICALL

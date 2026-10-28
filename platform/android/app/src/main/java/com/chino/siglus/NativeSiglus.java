@@ -50,8 +50,18 @@ public final class NativeSiglus {
     public static native void resize(long handle, int widthPx, int heightPx);
     public static native boolean setSurface(long handle, Surface surface, int widthPx, int heightPx);
     public static native void touch(long handle, int phase, double xPx, double yPx);
-    /** Right-button click (down+up) at surface pixels; used by the two-finger tap gesture. */
+    /**
+     * Right-button click (down+up delivered at once) at surface pixels. The player
+     * no longer uses it: the engine samples input once per pump, so both edges in
+     * one pump interval are a single invisible event to it. Kept for callers that
+     * really want one atomic click.
+     */
     public static native void rightClick(long handle, double xPx, double yPx);
+    /**
+     * One right-button edge; true is the press, false the release. The two-finger
+     * tap sends these from separate pump intervals, like a desktop right click.
+     */
+    public static native void rightButton(long handle, boolean pressed);
     /** Mouse-wheel notch at the game screen; positive scrolls up. Used by the two-finger swipe gesture. */
     public static native void wheel(long handle, int deltaY);
     /** Forward a raw key code to the engine (0x1B = Escape, the game's cancel/back key). */

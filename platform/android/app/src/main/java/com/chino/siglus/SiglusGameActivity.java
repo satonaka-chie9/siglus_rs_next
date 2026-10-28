@@ -285,6 +285,10 @@ public final class SiglusGameActivity extends AppCompatActivity
             lastFrameNs = 0;
             Choreographer.getInstance().removeFrameCallback(this);
         }
+        // Nothing will pump again to release a waiting edge, and a left button
+        // left down would swallow the next gesture once the loop restarts.
+        flushPendingLeftRelease(true);
+        releaseRightButton();
     }
 
     @Override
@@ -304,6 +308,9 @@ public final class SiglusGameActivity extends AppCompatActivity
         if (dtMs > 250) dtMs = 250; // clamp (pause/background)
 
         int stepStatus = NativeSiglus.step(handle, dtMs);
+        // One pump is done: the press this step sampled can now be followed by
+        // the release that was waiting for a separate pump interval.
+        notePump();
         if (stepStatus > 0) {
             finish();
             return;
@@ -326,16 +333,26 @@ public final class SiglusGameActivity extends AppCompatActivity
      * which a second finger turns the gesture into two-finger input. A press
      * that moves further than {@link #LEFT_PRESS_SLOP_DP} commits immediately so
      * drags never lose their start, and a tap that is still resting when the
-     * finger lifts commits as one atomic down+up pair. The engine consumes a
-     * left press that is held across a VM pump without registering the later
-     * release as a click, so a quick tap must never deliver its press and
-     * release in separate pump intervals.
+     * finger lifts commits at release.
      */
     private static final long LEFT_PRESS_DELAY_MS = 90;
     /** Movement (dp) that proves the gesture is a single-finger drag. */
     private static final float LEFT_PRESS_SLOP_DP = 16f;
-    /** Vertical two-finger travel that makes one mouse-wheel notch. */
-    private static final float WHEEL_STEP_PX = 48f;
+    /**
+     * How long the two-finger tap holds the right button before its release.
+     * Like {@link #sendLeftTouch}, the two edges have to land in different pump
+     * intervals, and this is longer than one frame at any refresh rate a phone
+     * runs at. Same hold as the iOS player.
+     */
+    private static final long RIGHT_BUTTON_HOLD_MS = 120;
+    /**
+     * Vertical two-finger travel (dp) that makes one mouse-wheel notch. Measured
+     * in dp, not raw pixels: the same gesture on a 1080p phone covers about
+     * three times as many pixels as on an iOS point grid, and a tap that merely
+     * travels in raw pixels used to be read as a wheel swipe, which then ate the
+     * right click.
+     */
+    private static final float WHEEL_STEP_DP = 48f;
     /** One wheel notch in VM delta units (matches the desktop LineDelta*120 mapping). */
     private static final int WHEEL_NOTCH = 120;
 
@@ -350,9 +367,104 @@ public final class SiglusGameActivity extends AppCompatActivity
     private double lastTouchY;
     private float wheelAnchorY;
     private float wheelAccum;
+    private float wheelStepPx = 48f;
     private boolean wheelUsed;
 
+    /**
+     * Pumps the engine has run since this Activity started. The VM samples its
+     * input once per pump and only counts a click whose press it saw while the
+     * button was still held, so a press and a release that both arrive between
+     * two frames are a single invisible event to it (this is what made the
+     * Summer Pockets title and syscom-bar buttons ignore quick taps). Every
+     * button edge is therefore delivered on the pump sequence instead of at the
+     * moment the finger moved, exactly like iOS.
+     */
+    private long pumpSeq;
+    /** The pump that the current left press was delivered after. */
+    private long leftDownPumpSeq = Long.MIN_VALUE;
+    private boolean pendingLeftRelease;
+    private int pendingLeftReleasePhase;
+    private double pendingLeftReleaseX;
+    private double pendingLeftReleaseY;
+    /** True while the two-finger tap holds the right button down. */
+    private boolean rightDown;
+
     private final Runnable delayedLeftPress = this::commitLeftPress;
+    private final Runnable rightButtonRelease = this::releaseRightButton;
+
+    /** Called by {@link #doFrame} once the engine has pumped for this frame. */
+    private void notePump() {
+        pumpSeq += 1;
+        flushPendingLeftRelease(false);
+    }
+
+    private void flushPendingLeftRelease(boolean force) {
+        if (!pendingLeftRelease) {
+            return;
+        }
+        if (!force && pumpSeq <= leftDownPumpSeq) {
+            return;
+        }
+        pendingLeftRelease = false;
+        if (handle == 0) {
+            return;
+        }
+        NativeSiglus.touch(handle, pendingLeftReleasePhase, pendingLeftReleaseX, pendingLeftReleaseY);
+    }
+
+    /**
+     * Deliver a left-button edge on the pump sequence: the press goes out at
+     * once, and a release that arrives in the same pump interval as that press
+     * waits for the next frame so the engine can observe press, then release.
+     */
+    private void sendLeftTouch(int phase, double x, double y) {
+        if (handle == 0) {
+            return;
+        }
+        if (phase == 0) {
+            // A new press must never overtake the release it follows, and that
+            // release belongs to the previous position, not to this one.
+            flushPendingLeftRelease(true);
+            leftDownPumpSeq = pumpSeq;
+            NativeSiglus.touch(handle, 0, x, y);
+            return;
+        }
+        if ((phase == 2 || phase == 3) && running && pumpSeq == leftDownPumpSeq) {
+            pendingLeftRelease = true;
+            pendingLeftReleasePhase = phase;
+            pendingLeftReleaseX = x;
+            pendingLeftReleaseY = y;
+            return;
+        }
+        NativeSiglus.touch(handle, phase, x, y);
+    }
+
+    /**
+     * Deliver the right-button edges of the two-finger tap. They are deliberately
+     * kept apart in time, the way a desktop right click is, so the script gets a
+     * pump in which the button is held and can answer it.
+     */
+    private void triggerRightClick() {
+        if (handle == 0) {
+            return;
+        }
+        NativeSiglus.touch(handle, 1, lastTouchX, lastTouchY);
+        NativeSiglus.rightButton(handle, true);
+        rightDown = true;
+        handler.removeCallbacks(rightButtonRelease);
+        handler.postDelayed(rightButtonRelease, RIGHT_BUTTON_HOLD_MS);
+    }
+
+    private void releaseRightButton() {
+        if (!rightDown) {
+            return;
+        }
+        rightDown = false;
+        handler.removeCallbacks(rightButtonRelease);
+        if (handle != 0) {
+            NativeSiglus.rightButton(handle, false);
+        }
+    }
 
     private void commitLeftPress() {
         if (!leftPressPending || handle == 0) {
@@ -360,7 +472,7 @@ public final class SiglusGameActivity extends AppCompatActivity
         }
         leftPressPending = false;
         leftDown = true;
-        NativeSiglus.touch(handle, 0, lastTouchX, lastTouchY);
+        sendLeftTouch(0, lastTouchX, lastTouchY);
     }
 
     @Override
@@ -371,16 +483,22 @@ public final class SiglusGameActivity extends AppCompatActivity
 
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
+                // A new gesture starts from a clean button state; a right click
+                // still held from the previous two-finger tap has to let go first.
+                releaseRightButton();
+                flushPendingLeftRelease(true);
                 multiTouch = false;
                 wheelUsed = false;
                 wheelAccum = 0;
                 downX = e.getX();
                 downY = e.getY();
-                touchSlopPx = LEFT_PRESS_SLOP_DP * getResources().getDisplayMetrics().density;
+                float density = getResources().getDisplayMetrics().density;
+                touchSlopPx = LEFT_PRESS_SLOP_DP * density;
+                wheelStepPx = WHEEL_STEP_DP * density;
                 lastTouchX = e.getX();
                 lastTouchY = e.getY();
                 // Position the pointer at once; the button state follows by slop,
-                // by timeout, or atomically at release.
+                // by timeout, or at release.
                 NativeSiglus.touch(handle, 1, lastTouchX, lastTouchY);
                 leftPressPending = true;
                 handler.postDelayed(delayedLeftPress, LEFT_PRESS_DELAY_MS);
@@ -397,22 +515,33 @@ public final class SiglusGameActivity extends AppCompatActivity
                 leftPressPending = false;
                 if (leftDown) {
                     leftDown = false;
-                    NativeSiglus.touch(handle, 2, lastTouchX, lastTouchY);
+                    sendLeftTouch(2, lastTouchX, lastTouchY);
                 }
                 wheelAnchorY = averageY(e);
                 wheelAccum = 0;
                 return true;
             }
+            case MotionEvent.ACTION_POINTER_UP: {
+                // The gesture is decided when the last finger lifts. Ignoring the
+                // first lift keeps a two-finger tap from becoming a wheel notch or
+                // a pointer drag, which used to eat the right click.
+                return true;
+            }
             case MotionEvent.ACTION_MOVE: {
                 if (multiTouch) {
+                    if (e.getPointerCount() < 2) {
+                        // One finger is already up: the swipe is over, and the
+                        // lone finger left on the glass must not move anything.
+                        return true;
+                    }
                     float y = averageY(e);
                     wheelAccum += y - wheelAnchorY;
                     wheelAnchorY = y;
-                    while (Math.abs(wheelAccum) >= WHEEL_STEP_PX) {
+                    while (Math.abs(wheelAccum) >= wheelStepPx) {
                         // Swipe down = wheel up (open backlog), swipe up = advance.
                         boolean up = wheelAccum > 0;
                         NativeSiglus.wheel(handle, up ? WHEEL_NOTCH : -WHEEL_NOTCH);
-                        wheelAccum += up ? -WHEEL_STEP_PX : WHEEL_STEP_PX;
+                        wheelAccum += up ? -wheelStepPx : wheelStepPx;
                         wheelUsed = true;
                     }
                 } else {
@@ -435,17 +564,17 @@ public final class SiglusGameActivity extends AppCompatActivity
                 lastTouchY = e.getY();
                 if (multiTouch) {
                     if (!wheelUsed) {
-                        NativeSiglus.rightClick(handle, lastTouchX, lastTouchY);
+                        triggerRightClick();
                     }
                 } else if (leftPressPending) {
-                    // Resting tap: deliver press+release together, in this same
-                    // callback, so no frame can pump between the two edges.
+                    // Resting tap: commit the press at release, then let
+                    // sendLeftTouch keep the release out of this pump interval.
                     leftPressPending = false;
-                    NativeSiglus.touch(handle, 0, lastTouchX, lastTouchY);
-                    NativeSiglus.touch(handle, 2, lastTouchX, lastTouchY);
+                    sendLeftTouch(0, lastTouchX, lastTouchY);
+                    sendLeftTouch(2, lastTouchX, lastTouchY);
                 } else if (leftDown) {
                     leftDown = false;
-                    NativeSiglus.touch(handle, 2, lastTouchX, lastTouchY);
+                    sendLeftTouch(2, lastTouchX, lastTouchY);
                 } else {
                     NativeSiglus.touch(handle, 1, lastTouchX, lastTouchY);
                 }
@@ -457,8 +586,9 @@ public final class SiglusGameActivity extends AppCompatActivity
                 leftPressPending = false;
                 if (leftDown) {
                     leftDown = false;
-                    NativeSiglus.touch(handle, 3, lastTouchX, lastTouchY);
+                    sendLeftTouch(3, lastTouchX, lastTouchY);
                 }
+                releaseRightButton();
                 multiTouch = false;
                 wheelAccum = 0;
                 return true;
