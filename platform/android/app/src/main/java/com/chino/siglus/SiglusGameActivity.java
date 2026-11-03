@@ -6,10 +6,12 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Choreographer;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Toast;
 import android.app.AlertDialog;
 import java.lang.ref.WeakReference;
@@ -88,6 +90,20 @@ public final class SiglusGameActivity extends AppCompatActivity
 
     private String gameRoot;
 
+    // ---- Soft keyboard (editbox text input) ----
+
+    /**
+     * The engine renders the text an editbox holds itself, so the keyboard anchor
+     * never shows anything: {@link SoftKeyboardHost} parks a 1px transparent
+     * EditText on the caret and forwards every commit, composition and deletion
+     * to the VM.
+     */
+    private SoftKeyboardHost keyboardHost;
+
+    /** VK codes: what {@code vm_key_from_platform_code} expects (0x08 backspace, 0x0D enter). */
+    private static final int ENGINE_KEY_BACKSPACE = 0x08;
+    private static final int ENGINE_KEY_ENTER = 0x0D;
+
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -114,6 +130,7 @@ public final class SiglusGameActivity extends AppCompatActivity
 
         applyImmersive();
         installBackKeyHandling();
+        setupSoftKeyboard();
     }
 
     /**
@@ -163,6 +180,9 @@ public final class SiglusGameActivity extends AppCompatActivity
         // device's own thread: mute it or the home screen keeps hearing the BGM.
         if (handle != 0) {
             NativeSiglus.setAudioPaused(handle, true);
+        }
+        if (keyboardHost != null) {
+            keyboardHost.reset();
         }
         stopFrameLoop();
         super.onPause();
@@ -321,6 +341,12 @@ public final class SiglusGameActivity extends AppCompatActivity
             // the Activity and last frame alive for logcat/debugging.
             running = false;
             return;
+        }
+
+        // Pumped: the scene may now be on (or off) an editbox screen, which is
+        // what decides whether the soft keyboard should be up.
+        if (keyboardHost != null) {
+            keyboardHost.update();
         }
 
         Choreographer.getInstance().postFrameCallback(this);
@@ -648,6 +674,55 @@ public final class SiglusGameActivity extends AppCompatActivity
         AlertDialog dialog = builder.create();
         dialog.setOnDismissListener(null);
         dialog.show();
+    }
+
+    // ---- Soft keyboard plumbing ----
+
+    /** What the keyboard host needs of the VM, polled once per pumped frame. */
+    private final SoftKeyboardHost.Engine editboxKeyboard = new SoftKeyboardHost.Engine() {
+        @Override
+        @Nullable
+        public int[] caretArea() {
+            return handle == 0 ? null : NativeSiglus.imeArea(handle);
+        }
+
+        @Override
+        public void commitText(String text) {
+            if (handle != 0) {
+                NativeSiglus.textInput(handle, text);
+            }
+        }
+
+        @Override
+        public void preeditText(@Nullable String text, int cursorStart, int cursorEnd) {
+            if (handle != 0) {
+                NativeSiglus.imePreedit(handle, text, cursorStart, cursorEnd);
+            }
+        }
+
+        @Override
+        public void sendBackspace() {
+            sendEngineKey(ENGINE_KEY_BACKSPACE);
+        }
+
+        @Override
+        public void sendEnter() {
+            sendEngineKey(ENGINE_KEY_ENTER);
+        }
+    };
+
+    private void setupSoftKeyboard() {
+        keyboardHost = new SoftKeyboardHost(
+                this, (ViewGroup) surfaceView.getParent(), surfaceView, editboxKeyboard);
+    }
+
+    /** One engine keypress as a VK-code down/up pair (0x08 backspace, 0x0D enter). */
+    private void sendEngineKey(int vkCode) {
+        if (handle == 0) {
+            return;
+        }
+        NativeSiglus.keyDown(handle, vkCode);
+        NativeSiglus.keyUp(handle, vkCode);
     }
 
     // ---- Launch contract ----

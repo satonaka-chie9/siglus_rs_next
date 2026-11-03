@@ -92,6 +92,52 @@ fn draw_backlog(sys: &mut System, frame: &mut Surface, page: usize) {
     );
 }
 
+/// The `CreateInput` boxes: a filled rectangle with the typed text and a caret
+/// on the focused one.
+pub fn draw_inputs(sys: &mut System, frame: &mut Surface) {
+    if sys.ui.inputs.is_empty() {
+        return;
+    }
+    let focused = sys.ui.focused_input;
+    let boxes: Vec<(i32, crate::ui::InputBox)> = sys
+        .ui
+        .inputs
+        .iter()
+        .map(|(index, input)| (*index, input.clone()))
+        .collect();
+    for (index, input) in boxes {
+        let (x, y, w, h) = input.rect;
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let background = solid(input.background);
+        let foreground = solid(input.foreground);
+        frame.fill(Rect::new(x, y, w, h), background, 255);
+        let advance = text(
+            sys,
+            frame,
+            &input.text,
+            x + 4,
+            y + 2,
+            input.font_size,
+            [foreground[0], foreground[1], foreground[2]],
+        );
+        if focused == Some(index) {
+            let caret = (x + 4 + advance).min(x + w - 2);
+            frame.fill(Rect::new(caret, y + 3, 2, (h - 6).max(1)), foreground, 255);
+        }
+    }
+}
+
+fn solid(colour: [i32; 3]) -> [u8; 4] {
+    [
+        colour[0].clamp(0, 255) as u8,
+        colour[1].clamp(0, 255) as u8,
+        colour[2].clamp(0, 255) as u8,
+        255,
+    ]
+}
+
 /// Draws the active dialog (if any) and records its hit rectangles.
 pub fn draw_overlay(sys: &mut System, frame: &mut Surface) {
     if let Some(page) = sys.text.backlog_view {

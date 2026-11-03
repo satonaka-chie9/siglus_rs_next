@@ -82,6 +82,100 @@ impl Ui {
             },
         );
     }
+
+    /// Caret rect `(x, y, w, h)` in frame pixels while a dialog is being typed
+    /// into, so a host can anchor a soft keyboard to it.  The rectangle is the
+    /// one the overlay renderer laid out for the selected row, so it is only
+    /// known once that frame has been drawn.
+    pub fn ime_area(&self) -> Option<(i32, i32, i32, i32)> {
+        if let Some(overlay) = &self.overlay {
+            // A dialog owns the keyboard; the boxes behind it do not.
+            overlay.editing.as_ref()?;
+            let (_, x, y, w, h) = *overlay
+                .hit_rects
+                .iter()
+                .find(|(row, ..)| *row == overlay.selected)?;
+            return Some((x, y, w, h));
+        }
+        let input = self.inputs.get(&self.focused_input?)?;
+        let (x, y, w, h) = input.rect;
+        Some((x, y, w.max(1), h.max(1)))
+    }
+
+    /// Text in the field the caret is in, for hosts that need to tell the IME
+    /// what is already there (see [`Ui::ime_area`]).
+    pub fn ime_text(&self) -> String {
+        if let Some(overlay) = &self.overlay {
+            return overlay.editing.clone().unwrap_or_default();
+        }
+        match self.focused_input.and_then(|index| self.inputs.get(&index)) {
+            Some(input) => input.text.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// Hands typed text to the focused `CreateInput` box and focuses a box the
+    /// player clicks.  Everything else is passed on to the script.
+    pub fn poll_text_input(&mut self, mouse: (i32, i32), events: Vec<InputEvent>) -> Vec<InputEvent> {
+        let mut rest = Vec::with_capacity(events.len());
+        for event in events {
+            match event {
+                InputEvent::Press(Button::Left) => {
+                    if let Some(index) = self.input_at(mouse.0, mouse.1) {
+                        self.focused_input = Some(index);
+                    }
+                    rest.push(InputEvent::Press(Button::Left));
+                }
+                InputEvent::Text(text) => {
+                    if !self.type_text(&text) {
+                        rest.push(InputEvent::Text(text));
+                    }
+                }
+                InputEvent::KeyDown(Key::Backspace) => {
+                    if !self.erase_char() {
+                        rest.push(InputEvent::KeyDown(Key::Backspace));
+                    }
+                }
+                other => rest.push(other),
+            }
+        }
+        rest
+    }
+
+    fn focused_box(&mut self) -> Option<&mut InputBox> {
+        let index = self.focused_input?;
+        self.inputs.get_mut(&index)
+    }
+
+    fn type_text(&mut self, text: &str) -> bool {
+        match self.focused_box() {
+            Some(input) => {
+                input.text.extend(text.chars().filter(|c| !c.is_control()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn erase_char(&mut self) -> bool {
+        match self.focused_box() {
+            Some(input) => {
+                input.text.pop();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn input_at(&self, x: i32, y: i32) -> Option<i32> {
+        self.inputs
+            .iter()
+            .find(|(_, input)| {
+                let (ix, iy, iw, ih) = input.rect;
+                x >= ix && y >= iy && x < ix + iw && y < iy + ih
+            })
+            .map(|(index, _)| *index)
+    }
 }
 
 /// Keyboard/mouse navigation shared by the list dialogs. Returns
@@ -487,5 +581,31 @@ impl LongOp for MessageBox {
 
     fn name(&self) -> &'static str {
         "message box"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_area_follows_the_edited_row() {
+        let mut ui = Ui::default();
+        assert_eq!(ui.ime_area(), None);
+        ui.overlay = Some(Overlay {
+            rows: vec![Row {
+                text: "名前".into(),
+                enabled: true,
+            }],
+            selected: 0,
+            editing: Some("あ".into()),
+            hit_rects: vec![(0, 10, 20, 300, 24)],
+            ..Overlay::default()
+        });
+        assert_eq!(ui.ime_area(), Some((10, 20, 300, 24)));
+        // A list without a field to type into (save slots, message boxes)
+        // must not raise a keyboard.
+        ui.overlay.as_mut().unwrap().editing = None;
+        assert_eq!(ui.ime_area(), None);
     }
 }

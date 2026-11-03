@@ -134,6 +134,10 @@ void game_fb_wheel(GameFbHandle *game, int32_t up);
  * 0x100+n F-n, 0x10000+c Unicode character c. */
 void game_fb_key(GameFbHandle *game, uint32_t code, int32_t pressed);
 void game_fb_text(GameFbHandle *game, const char *text_utf8);
+/* 1 when the game wants typed text; fills out_xywh (4 x int32) with the caret rect in frame pixels. */
+int32_t game_fb_ime_area(GameFbHandle *game, int32_t *out_xywh);
+/* Text already in the focused field (NUL-terminated; valid until the next call). */
+const char *game_fb_ime_text(GameFbHandle *game);
 /* Silences output while the Activity is backgrounded (paused non-zero). */
 void game_fb_set_audio_paused(GameFbHandle *game, int32_t paused);
 int32_t game_fb_cursor_visible(GameFbHandle *game);

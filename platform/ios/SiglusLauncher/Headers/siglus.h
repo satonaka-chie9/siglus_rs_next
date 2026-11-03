@@ -50,6 +50,10 @@ void siglus_ios_right_button(void *handle, int32_t pressed);
 void siglus_ios_wheel(void *handle, int32_t delta_y);
 void siglus_ios_text_input(void *handle, const char *text_utf8);
 void siglus_ios_ime_preedit(void *handle, const char *text_utf8, int32_t cursor_start, int32_t cursor_end);
+void siglus_ios_key_down(void *handle, int32_t key_code);
+void siglus_ios_key_up(void *handle, int32_t key_code);
+/* 1 when a soft keyboard is wanted; fills out_xywh (4 x int32) with the caret rect in logical game coordinates. */
+int32_t siglus_ios_ime_area(void *handle, int32_t *out_xywh);
 void siglus_ios_destroy(void *handle);
 #endif
 
@@ -129,6 +133,10 @@ void game_fb_wheel(GameFbHandle *game, int32_t up);
  * 0x100+n F-n, 0x10000+c Unicode character c. */
 void game_fb_key(GameFbHandle *game, uint32_t code, int32_t pressed);
 void game_fb_text(GameFbHandle *game, const char *text_utf8);
+/* 1 when the game wants typed text; fills out_xywh (4 x int32) with the caret rect in frame pixels. */
+int32_t game_fb_ime_area(GameFbHandle *game, int32_t *out_xywh);
+/* Text already in the focused field (NUL-terminated; valid until the next call). */
+const char *game_fb_ime_text(GameFbHandle *game);
 int32_t game_fb_cursor_visible(GameFbHandle *game);
 const char *game_fb_title(GameFbHandle *game);
 void game_fb_close(GameFbHandle *game);

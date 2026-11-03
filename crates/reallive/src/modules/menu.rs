@@ -154,8 +154,14 @@ pub fn text_input(machine: &mut Machine, command: &Command) -> Result<()> {
         1701 => {
             let index = machine.int_param(command, 0)?;
             machine.sys.ui.inputs.remove(&index);
+            if machine.sys.ui.focused_input == Some(index) {
+                machine.sys.ui.focused_input = None;
+            }
         }
-        1702 => machine.sys.ui.inputs.clear(),
+        1702 => {
+            machine.sys.ui.inputs.clear();
+            machine.sys.ui.focused_input = None;
+        }
         1703 => {
             let index = machine.int_param(command, 0)?;
             machine.sys.ui.focused_input = Some(index);

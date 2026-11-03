@@ -73,6 +73,20 @@ public final class FramebufferView extends View {
         return new int[] {ix, iy};
     }
 
+    /** Converts a frame rectangle to view coordinates, the inverse of {@link #toFrame}. */
+    public int[] toView(int x, int y, int width, int height) {
+        if (frame == null) return new int[] {0, 0, 1, 1};
+        layoutFrame();
+        float sx = dst.width() / (float) Math.max(1, frame.getWidth());
+        float sy = dst.height() / (float) Math.max(1, frame.getHeight());
+        return new int[] {
+                dst.left + Math.round(x * sx),
+                dst.top + Math.round(y * sy),
+                Math.max(1, Math.round(width * sx)),
+                Math.max(1, Math.round(height * sy)),
+        };
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         canvas.drawColor(0xFF000000);

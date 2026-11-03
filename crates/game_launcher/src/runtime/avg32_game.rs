@@ -106,6 +106,14 @@ impl FramebufferGame for Avg32Game {
         self.engine.text_input(text);
     }
 
+    fn ime_area(&self) -> Option<(i32, i32, i32, i32)> {
+        self.engine.ime_area()
+    }
+
+    fn ime_text(&self) -> String {
+        self.engine.ime_text()
+    }
+
     fn cursor_visible(&self) -> bool {
         self.engine.cursor_visible()
     }

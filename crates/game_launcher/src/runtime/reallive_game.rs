@@ -118,6 +118,14 @@ impl FramebufferGame for RealLiveGame {
         self.engine.input(InputEvent::Text(text.to_owned()));
     }
 
+    fn ime_area(&self) -> Option<(i32, i32, i32, i32)> {
+        self.engine.machine.sys.ui.ime_area()
+    }
+
+    fn ime_text(&self) -> String {
+        self.engine.machine.sys.ui.ime_text()
+    }
+
     fn cursor_visible(&self) -> bool {
         self.engine.machine.sys.cursor_visible
     }

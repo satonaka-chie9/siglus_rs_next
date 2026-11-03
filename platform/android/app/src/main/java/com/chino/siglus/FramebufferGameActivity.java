@@ -8,6 +8,7 @@ import android.view.Choreographer;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -51,6 +52,65 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
     private boolean skipping;
     private boolean paused;
 
+    /**
+     * RealLive, AVG32 and UK2 draw their own text fields, so the keyboard anchor
+     * lives in the container above the frame view and every keystroke is handed
+     * to the runtime instead ({@link SoftKeyboardHost}).
+     */
+    private SoftKeyboardHost keyboardHost;
+
+    private final SoftKeyboardHost.Engine framebufferKeyboard = new SoftKeyboardHost.Engine() {
+        @Override
+        @Nullable
+        public int[] caretArea() {
+            if (handle == 0) {
+                return null;
+            }
+            // The runtime answers in frame pixels; the anchor lives in view pixels.
+            int[] area = NativeGames.fbImeArea(handle);
+            return area == null ? null : view.toView(area[0], area[1], area[2], area[3]);
+        }
+
+        @Override
+        public void commitText(String text) {
+            if (handle != 0) {
+                NativeGames.fbText(handle, text);
+            }
+        }
+
+        @Override
+        public void preeditText(@Nullable String text, int cursorStart, int cursorEnd) {
+            // These engines have no pre-edit drawing; the IME shows its own candidates.
+        }
+
+        @Override
+        public void sendBackspace() {
+            sendKey(NativeGames.KEY_BACKSPACE);
+        }
+
+        @Override
+        public void sendEnter() {
+            sendKey(NativeGames.KEY_ENTER);
+        }
+
+        @Override
+        public String textBeforeCaret() {
+            if (handle == 0) {
+                return "";
+            }
+            String text = NativeGames.fbImeText(handle);
+            return text == null ? "" : text;
+        }
+    };
+
+    private void sendKey(int code) {
+        if (handle == 0) {
+            return;
+        }
+        NativeGames.fbKey(handle, code, true);
+        NativeGames.fbKey(handle, code, false);
+    }
+
     @Nullable private Bitmap bitmap;
     @Nullable private ByteBuffer buffer;
     private int frameW;
@@ -90,6 +150,7 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
         findViewById(R.id.btn_menu).setOnClickListener(v -> rightClick());
         skipButton.setOnClickListener(v -> toggleSkip());
         view.setOnTouchListener((v, ev) -> onGameTouch(ev));
+        keyboardHost = new SoftKeyboardHost(this, (ViewGroup) view.getParent(), view, framebufferKeyboard);
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -161,6 +222,11 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
             return;
         }
         presentFrame();
+        // The engine opens and closes its text fields between frames, so the
+        // keyboard is re-anchored on every pumped frame.
+        if (keyboardHost != null) {
+            keyboardHost.update();
+        }
         Choreographer.getInstance().postFrameCallback(this);
     }
 
@@ -399,6 +465,9 @@ public final class FramebufferGameActivity extends AppCompatActivity implements 
     @Override
     protected void onPause() {
         paused = true;
+        if (keyboardHost != null) {
+            keyboardHost.reset();
+        }
         // Stopping the frame loop freezes the game, but the audio device runs
         // on its own thread: mute it or the home screen keeps hearing the BGM.
         if (handle != 0) {

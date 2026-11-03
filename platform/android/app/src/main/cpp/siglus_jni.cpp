@@ -36,6 +36,9 @@ using right_click_fn_t = void (*)(void* handle, double x_px, double y_px);
 using right_button_fn_t = void (*)(void* handle, int32_t pressed);
 using wheel_fn_t = void (*)(void* handle, int32_t delta_y);
 using key_fn_t = void (*)(void* handle, int32_t key_code);
+using text_fn_t = void (*)(void* handle, const char* text_utf8);
+using ime_preedit_fn_t = void (*)(void* handle, const char* text_utf8, int32_t cursor_start, int32_t cursor_end);
+using ime_area_fn_t = int32_t (*)(void* handle, int32_t* out_xywh);
 using destroy_fn_t = void (*)(void* handle);
 using init_context_fn_t = void (*)(void* java_vm_ptr, void* app_context_global_ref);
 using string_free_fn_t = void (*)(char* ptr);
@@ -55,6 +58,9 @@ struct Api {
     wheel_fn_t wheel = nullptr;
     key_fn_t key_down = nullptr;
     key_fn_t key_up = nullptr;
+    text_fn_t text_input = nullptr;
+    ime_preedit_fn_t ime_preedit = nullptr;
+    ime_area_fn_t ime_area = nullptr;
     destroy_fn_t destroy = nullptr;
     init_context_fn_t init_context = nullptr;
     string_free_fn_t string_free = nullptr;
@@ -106,6 +112,9 @@ static void load_api_or_log() {
         g_api.wheel = reinterpret_cast<wheel_fn_t>(load_symbol("siglus_android_wheel"));
         g_api.key_down = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_down"));
         g_api.key_up = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_up"));
+        g_api.text_input = reinterpret_cast<text_fn_t>(load_symbol("siglus_android_text_input"));
+        g_api.ime_preedit = reinterpret_cast<ime_preedit_fn_t>(load_symbol("siglus_android_ime_preedit"));
+        g_api.ime_area = reinterpret_cast<ime_area_fn_t>(load_symbol("siglus_android_ime_area"));
         g_api.destroy = reinterpret_cast<destroy_fn_t>(load_symbol("siglus_android_destroy"));
         g_api.init_context = reinterpret_cast<init_context_fn_t>(load_symbol("siglus_android_init_context"));
         g_api.string_free = reinterpret_cast<string_free_fn_t>(load_symbol("siglus_string_free"));
@@ -132,6 +141,9 @@ static void load_api_or_log() {
         }
         if (!g_api.set_audio_paused) {
             LOGW("siglus_android_set_audio_paused is missing; sound keeps playing in the background");
+        }
+        if (!g_api.text_input || !g_api.ime_preedit || !g_api.ime_area) {
+            LOGW("siglus_android text/ime symbols are missing; soft-keyboard text input disabled");
         }
     });
 }
@@ -517,6 +529,56 @@ Java_com_chino_siglus_NativeSiglus_keyUp(JNIEnv*, jclass, jlong handle, jint key
     g_api.key_up(reinterpret_cast<void*>(handle), static_cast<int32_t>(key_code));
 }
 
+/** Committed IME text (post-conversion).  Null/empty strings are ignored. */
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_textInput(JNIEnv* env, jclass, jlong handle, jstring text) {
+    load_api_or_log();
+    if (!g_api.text_input || handle == 0) {
+        return;
+    }
+    const char* t = get_utf8_or_null(env, text);
+    g_api.text_input(reinterpret_cast<void*>(handle), t);
+    release_utf8(env, text, t);
+}
+
+/** IME in-composition (pre-edit) text; null ends or cancels the composition. */
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_imePreedit(JNIEnv* env, jclass,
+                                            jlong handle,
+                                            jstring text,
+                                            jint cursor_start,
+                                            jint cursor_end) {
+    load_api_or_log();
+    if (!g_api.ime_preedit || handle == 0) {
+        return;
+    }
+    const char* t = get_utf8_or_null(env, text);
+    g_api.ime_preedit(reinterpret_cast<void*>(handle), t,
+                      static_cast<int32_t>(cursor_start), static_cast<int32_t>(cursor_end));
+    release_utf8(env, text, t);
+}
+
+/** Caret rect {x, y, w, h} in surface pixels, or null when no soft keyboard is wanted. */
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_chino_siglus_NativeSiglus_imeArea(JNIEnv* env, jclass, jlong handle) {
+    load_api_or_log();
+    if (!g_api.ime_area || handle == 0) {
+        return nullptr;
+    }
+    int32_t area[4] = {0, 0, 0, 0};
+    if (!g_api.ime_area(reinterpret_cast<void*>(handle), area)) {
+        return nullptr;
+    }
+    jintArray out = env->NewIntArray(4);
+    if (!out) {
+        return nullptr;
+    }
+    jint vals[4] = {static_cast<jint>(area[0]), static_cast<jint>(area[1]),
+                    static_cast<jint>(area[2]), static_cast<jint>(area[3])};
+    env->SetIntArrayRegion(out, 0, 4, vals);
+    return out;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_chino_siglus_NativeSiglus_destroy(JNIEnv*, jclass, jlong handle) {
     load_api_or_log();
@@ -549,6 +611,8 @@ using game_fb_xy_fn_t = void (*)(void*, int32_t, int32_t);
 using game_fb_int_fn_t = void (*)(void*, int32_t);
 using game_fb_key_fn_t = void (*)(void*, uint32_t, int32_t);
 using game_fb_text_fn_t = void (*)(void*, const char*);
+using game_fb_ime_area_fn_t = int32_t (*)(void*, int32_t*);
+using game_fb_ime_text_fn_t = const char* (*)(void*);
 using game_fb_close_fn_t = void (*)(void*);
 
 struct GameApi {
@@ -565,6 +629,8 @@ struct GameApi {
     game_fb_int_fn_t fb_set_audio_paused = nullptr;
     game_fb_key_fn_t fb_key = nullptr;
     game_fb_text_fn_t fb_text = nullptr;
+    game_fb_ime_area_fn_t fb_ime_area = nullptr;
+    game_fb_ime_text_fn_t fb_ime_text = nullptr;
     game_fb_close_fn_t fb_close = nullptr;
 };
 
@@ -590,6 +656,8 @@ static void load_game_api_or_log() {
         g_game_api.fb_set_audio_paused = reinterpret_cast<game_fb_int_fn_t>(load_symbol("game_fb_set_audio_paused"));
         g_game_api.fb_key = reinterpret_cast<game_fb_key_fn_t>(load_symbol("game_fb_key"));
         g_game_api.fb_text = reinterpret_cast<game_fb_text_fn_t>(load_symbol("game_fb_text"));
+        g_game_api.fb_ime_area = reinterpret_cast<game_fb_ime_area_fn_t>(load_symbol("game_fb_ime_area"));
+        g_game_api.fb_ime_text = reinterpret_cast<game_fb_ime_text_fn_t>(load_symbol("game_fb_ime_text"));
         g_game_api.fb_close = reinterpret_cast<game_fb_close_fn_t>(load_symbol("game_fb_close"));
     });
 }
@@ -762,6 +830,36 @@ Java_com_chino_siglus_NativeGames_fbText(JNIEnv* env, jclass, jlong handle, jstr
     const char* t = get_utf8_or_null(env, text);
     g_game_api.fb_text(reinterpret_cast<void*>(handle), t);
     release_utf8(env, text, t);
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_chino_siglus_NativeGames_fbImeArea(JNIEnv* env, jclass, jlong handle) {
+    load_game_api_or_log();
+    if (!g_game_api.fb_ime_area || handle == 0) {
+        return nullptr;
+    }
+    int32_t area[4] = {0, 0, 0, 0};
+    if (!g_game_api.fb_ime_area(reinterpret_cast<void*>(handle), area)) {
+        return nullptr;
+    }
+    jintArray out = env->NewIntArray(4);
+    if (!out) {
+        return nullptr;
+    }
+    jint vals[4] = {static_cast<jint>(area[0]), static_cast<jint>(area[1]),
+                    static_cast<jint>(area[2]), static_cast<jint>(area[3])};
+    env->SetIntArrayRegion(out, 0, 4, vals);
+    return out;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_chino_siglus_NativeGames_fbImeText(JNIEnv* env, jclass, jlong handle) {
+    load_game_api_or_log();
+    if (!g_game_api.fb_ime_text || handle == 0) {
+        return nullptr;
+    }
+    const char* text = g_game_api.fb_ime_text(reinterpret_cast<void*>(handle));
+    return text ? env->NewStringUTF(text) : nullptr;
 }
 
 extern "C" JNIEXPORT void JNICALL

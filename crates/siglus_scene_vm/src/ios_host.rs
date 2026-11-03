@@ -385,6 +385,31 @@ pub unsafe extern "C" fn siglus_ios_key_up(handle: *mut c_void, key_code: i32) {
     host.key_up_code(key_code);
 }
 
+/// Editbox caret area for soft-keyboard anchoring.
+///
+/// Returns 1 when the current scene wants a soft keyboard (a focused, visible
+/// editbox) and fills `out_xywh` (4 x i32) with the caret rect in *logical game
+/// coordinates*; the host maps those through its own aspect-fit viewport.
+/// Returns 0 when no keyboard should be shown.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ios_ime_area(handle: *mut c_void, out_xywh: *mut i32) -> i32 {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
+        return 0;
+    };
+    let Some((lx, ly, lw, lh)) = host.focused_editbox_ime_area() else {
+        return 0;
+    };
+    if !out_xywh.is_null() {
+        unsafe {
+            *out_xywh.offset(0) = lx;
+            *out_xywh.offset(1) = ly;
+            *out_xywh.offset(2) = lw;
+            *out_xywh.offset(3) = lh;
+        }
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_ios_destroy(handle: *mut c_void) {
     if handle.is_null() {

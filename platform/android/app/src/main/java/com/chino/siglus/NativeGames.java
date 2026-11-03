@@ -61,6 +61,10 @@ public final class NativeGames {
     public static native void fbWheel(long handle, boolean up);
     public static native void fbKey(long handle, int code, boolean pressed);
     public static native void fbText(long handle, String text);
+    /** Caret rect {x, y, width, height} in frame pixels while the game wants typed text, else null. */
+    public static native int[] fbImeArea(long handle);
+    /** Text already in the focused field, so the IME knows a backspace has something to delete. */
+    public static native String fbImeText(long handle);
     /** Mutes output while the Activity is backgrounded; sound keeps its position. */
     public static native void fbSetAudioPaused(long handle, boolean paused);
     public static native void fbClose(long handle);

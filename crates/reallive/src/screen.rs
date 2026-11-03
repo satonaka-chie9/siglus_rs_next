@@ -113,6 +113,7 @@ pub fn compose(sys: &mut System) -> Surface {
             frame.stretch_blit(picture, picture.rect(), dest, 255, Blend::Copy);
         }
     }
+    crate::ui_render::draw_inputs(sys, &mut frame);
     crate::ui_render::draw_overlay(sys, &mut frame);
     frame
 }

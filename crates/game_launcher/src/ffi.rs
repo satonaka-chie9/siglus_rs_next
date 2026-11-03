@@ -132,6 +132,7 @@ pub unsafe extern "C" fn game_add_font_file(path: *const c_char) -> i32 {
 pub struct FbHandle {
     game: Box<dyn FramebufferGame>,
     title: Option<CString>,
+    ime_text: Option<CString>,
 }
 
 /// Opens a RealLive, AVG32 or UK2 game for frame-by-frame hosting.
@@ -165,7 +166,11 @@ pub unsafe extern "C" fn game_fb_open(
         .unwrap_or(engine_detect::EngineKind::Unknown);
     let nls = unsafe { str_arg(nls) }.and_then(Nls::parse);
     match runtime::open(Path::new(root), engine, nls) {
-        Ok(game) => Box::into_raw(Box::new(FbHandle { game, title: None })),
+        Ok(game) => Box::into_raw(Box::new(FbHandle {
+            game,
+            title: None,
+            ime_text: None,
+        })),
         Err(error) => report(format!("{error:#}")),
     }
 }
@@ -282,6 +287,52 @@ pub unsafe extern "C" fn game_fb_text(game: *mut FbHandle, text: *const c_char) 
     if let (Some(handle), Some(text)) = (handle(game), unsafe { str_arg(text) }) {
         handle.game.text(text);
     }
+}
+
+/// 1 when the game wants typed text and `out_xywh` (4 x i32) is filled with the
+/// caret rect in frame pixels; 0 when no soft keyboard should be shown.
+///
+/// # Safety
+///
+/// `game` must be null or a live handle; `out_xywh` must be null or writable
+/// for four `i32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn game_fb_ime_area(game: *mut FbHandle, out_xywh: *mut i32) -> i32 {
+    let Some(handle) = handle(game) else {
+        return 0;
+    };
+    let Some((x, y, w, h)) = handle.game.ime_area() else {
+        return 0;
+    };
+    if !out_xywh.is_null() {
+        unsafe {
+            *out_xywh.offset(0) = x;
+            *out_xywh.offset(1) = y;
+            *out_xywh.offset(2) = w;
+            *out_xywh.offset(3) = h;
+        }
+    }
+    1
+}
+
+/// Text already in the field the caret is in; NUL-terminated, valid until the
+/// next call on this handle (do not free).  Soft keyboards ask for this to
+/// decide whether a backspace has anything to delete.
+///
+/// # Safety
+///
+/// `game` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn game_fb_ime_text(game: *mut FbHandle) -> *const c_char {
+    let Some(handle) = handle(game) else {
+        return ptr::null();
+    };
+    let text = handle.game.ime_text().replace('\0', "");
+    handle.ime_text = CString::new(text).ok();
+    handle
+        .ime_text
+        .as_ref()
+        .map_or(ptr::null(), |text| text.as_ptr())
 }
 
 /// Mutes (`paused` non-zero) or restores output.  Hosts call this when they go

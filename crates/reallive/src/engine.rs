@@ -181,6 +181,11 @@ impl Engine {
             polled.update(&mut machine.sys);
             machine.sys.polled_buttons = Some(polled);
         }
+        // Text boxes created with `CreateInput` own the keyboard while focused;
+        // the script still sees every other event.
+        let mouse = machine.sys.input.mouse;
+        let events = std::mem::take(&mut machine.sys.input.events);
+        machine.sys.input.events = machine.sys.ui.poll_text_input(mouse, events);
         self.call_interrupt();
         let machine = &mut self.machine;
         machine.run();
@@ -223,8 +228,11 @@ impl Engine {
         // on top of the frame. While one is up the script is paused, so in
         // manual drawing mode nothing asks for the refresh that would draw it:
         // compose whenever an overlay is pending, and once more when it goes.
-        let overlay =
-            self.machine.sys.ui.overlay.is_some() || self.machine.sys.text.backlog_view.is_some();
+        // `CreateInput` boxes are the same: they only change when typed into,
+        // which is not a script request either.
+        let overlay = self.machine.sys.ui.overlay.is_some()
+            || self.machine.sys.text.backlog_view.is_some()
+            || !self.machine.sys.ui.inputs.is_empty();
         let stale_overlay = std::mem::replace(&mut self.shown_overlay, overlay);
         let gfx = &mut self.machine.sys.gfx;
         let manual = gfx.draw_mode == crate::graphics::DrawMode::Manual;

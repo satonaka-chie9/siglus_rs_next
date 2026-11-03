@@ -685,6 +685,17 @@ impl System {
         }
     }
 
+    /// Caret rect `(x, y, w, h)` in frame pixels while an editable text box is
+    /// open, so a host can anchor a soft keyboard to it.
+    pub fn ime_area(&self) -> Option<(i32, i32, i32, i32)> {
+        crate::menu::name_input_ime_area(self)
+    }
+
+    /// Text already in the focused name-input field (see [`Self::ime_area`]).
+    pub fn ime_text(&self) -> String {
+        crate::menu::name_input_text_value(self)
+    }
+
     /// The key pressed within the last 200 ms.
     pub fn key_input(&mut self) -> u8 {
         let now = self.now();

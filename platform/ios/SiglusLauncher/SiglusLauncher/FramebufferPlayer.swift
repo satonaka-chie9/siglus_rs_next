@@ -25,6 +25,14 @@ private func game_fb_wheel(_ game: OpaquePointer?, _ up: Int32)
 @_silgen_name("game_fb_key")
 private func game_fb_key(_ game: OpaquePointer?, _ code: UInt32, _ pressed: Int32)
 
+@_silgen_name("game_fb_text")
+private func game_fb_text(_ game: OpaquePointer?, _ text: UnsafePointer<CChar>?)
+
+/// 1 while an in-game text field wants typed text; `outXywh` then receives the
+/// caret rect (x, y, w, h) in frame pixels.
+@_silgen_name("game_fb_ime_area")
+private func game_fb_ime_area(_ game: OpaquePointer?, _ outXywh: UnsafeMutablePointer<Int32>?) -> Int32
+
 @_silgen_name("game_fb_close")
 private func game_fb_close(_ game: OpaquePointer?)
 
@@ -34,6 +42,7 @@ private func game_string_free(_ ptr: UnsafeMutablePointer<CChar>?)
 private enum FbKey {
     static let enter: UInt32 = 1
     static let escape: UInt32 = 2
+    static let backspace: UInt32 = 12
     static let ctrl: UInt32 = 14
 }
 
@@ -72,6 +81,20 @@ final class FramebufferGameView: UIView {
         let cx = min(max(x, 0), frameSize.width - 1)
         let cy = min(max(y, 0), frameSize.height - 1)
         return (Int32(cx), Int32(cy))
+    }
+
+    /// Maps a caret rect given in frame pixels into this view's point space, so a
+    /// keyboard anchor can sit on the field the engine is drawing.
+    func rectInPoints(_ x: Int32, _ y: Int32, _ w: Int32, _ h: Int32) -> CGRect {
+        let rect = contentRect
+        let sx = rect.width / max(frameSize.width, 1)
+        let sy = rect.height / max(frameSize.height, 1)
+        return CGRect(
+            x: rect.minX + CGFloat(x) * sx,
+            y: rect.minY + CGFloat(y) * sy,
+            width: max(1.0, CGFloat(w) * sx),
+            height: max(1.0, CGFloat(h) * sy)
+        )
     }
 
     func display(pixels: UnsafePointer<UInt8>, width: Int, height: Int) {
@@ -175,6 +198,26 @@ final class FramebufferGameView: UIView {
     }
 }
 
+// MARK: - Soft-keyboard anchor
+
+/// A 1px invisible text field that owns the keyboard while the game draws its
+/// own text field.  The engine stores and renders the typed text, so this field
+/// is only the responder the system keyboard (and its Japanese conversion)
+/// talks to: committed characters are forwarded to the runtime and the field is
+/// emptied again.  A delete on the empty field is the soft keyboard's backspace.
+final class FramebufferKeyboardField: UITextField {
+    var onDeleteWhenEmpty: (() -> Void)?
+
+    override func deleteBackward() {
+        let marked = (self as? UITextInput)?.markedTextRange
+        if (text ?? "").isEmpty && marked == nil {
+            onDeleteWhenEmpty?()
+            return
+        }
+        super.deleteBackward()
+    }
+}
+
 final class FramebufferPlayerViewController: UIViewController {
     private let game: GameEntry
     private let onExit: () -> Void
@@ -183,8 +226,23 @@ final class FramebufferPlayerViewController: UIViewController {
     private var lastTimestamp: CFTimeInterval? = nil
     private var skipHeld = false
     private let gameView = FramebufferGameView(frame: .zero)
+    /// Game surface plus keyboard anchor, panned up together so the row being
+    /// typed into clears the keyboard without shrinking the picture.
+    private let stage = UIView()
     private let toolbar = UIStackView()
     private var skipButton: UIButton? = nil
+
+    // ---- Soft keyboard (in-game text fields) ----
+    private var keyboardField: FramebufferKeyboardField?
+    private var keyboardActive = false
+    /// Last caret rect the runtime asked for, as {x, y, w, h} in frame pixels.
+    private var lastImeRect: [Int32]?
+    /// Field content already forwarded to the runtime as committed text.
+    private var imeCommittedPrefix = ""
+    /// Height the keyboard currently occupies at the bottom of the screen.
+    private var keyboardHeight: CGFloat = 0
+    /// Gap kept between the caret and the top edge of the keyboard.
+    private static let caretClearance: CGFloat = 20
 
     init(game: GameEntry, onExit: @escaping () -> Void) {
         self.game = game
@@ -198,13 +256,19 @@ final class FramebufferPlayerViewController: UIViewController {
     override func loadView() {
         view = UIView()
         view.backgroundColor = .black
+        stage.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stage)
         gameView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(gameView)
+        stage.addSubview(gameView)
         NSLayoutConstraint.activate([
-            gameView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            gameView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            gameView.topAnchor.constraint(equalTo: view.topAnchor),
-            gameView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            stage.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stage.topAnchor.constraint(equalTo: view.topAnchor),
+            stage.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            gameView.leadingAnchor.constraint(equalTo: stage.leadingAnchor),
+            gameView.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
+            gameView.topAnchor.constraint(equalTo: stage.topAnchor),
+            gameView.bottomAnchor.constraint(equalTo: stage.bottomAnchor),
         ])
 
         toolbar.axis = .vertical
@@ -234,6 +298,17 @@ final class FramebufferPlayerViewController: UIViewController {
         return button
     }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let center = NotificationCenter.default
+        for name in [UIResponder.keyboardWillChangeFrameNotification,
+                     UIResponder.keyboardDidChangeFrameNotification] {
+            center.addObserver(self, selector: #selector(keyboardFrameChanged(_:)), name: name, object: nil)
+        }
+        center.addObserver(self, selector: #selector(keyboardWillHide(_:)),
+                           name: UIResponder.keyboardWillHideNotification, object: nil)
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if #available(iOS 16.0, *) {
@@ -248,9 +323,11 @@ final class FramebufferPlayerViewController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopDisplayLink()
+        hideKeyboard()
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         stopDisplayLink()
         if let handle {
             game_fb_close(handle)
@@ -316,6 +393,163 @@ final class FramebufferPlayerViewController: UIViewController {
         if let pixels = game_fb_frame(handle, &w, &h), w > 0, h > 0 {
             gameView.display(pixels: pixels, width: Int(w), height: Int(h))
         }
+        // Pumped: whether one of the game's own fields wants text now decides the keyboard.
+        updateKeyboard()
+    }
+
+    // MARK: - Soft keyboard
+
+    /// Ask the runtime every frame whether an in-game text field wants typed
+    /// text, and raise or lower the keyboard to match.
+    private func updateKeyboard() {
+        guard let handle else { return }
+        var rect: [Int32] = [0, 0, 0, 0]
+        guard game_fb_ime_area(handle, &rect) != 0 else {
+            if keyboardActive { hideKeyboard() }
+            return
+        }
+        rect[2] = max(1, rect[2])
+        rect[3] = max(1, rect[3])
+        let moved = lastImeRect != rect
+        lastImeRect = rect
+        if !keyboardActive {
+            keyboardActive = true
+            imeCommittedPrefix = ""
+            let f = ensureKeyboardField()
+            f.text = ""
+            positionKeyboardField()
+            f.becomeFirstResponder()
+        } else if moved {
+            // The caret only advanced because text arrived: keep the IME session,
+            // just follow it.
+            positionKeyboardField()
+        }
+        updateCaretPan()
+    }
+
+    private func ensureKeyboardField() -> FramebufferKeyboardField {
+        if let f = keyboardField { return f }
+        let f = FramebufferKeyboardField(frame: .zero)
+        f.delegate = self
+        f.backgroundColor = .clear
+        f.textColor = .clear
+        f.tintColor = .clear
+        f.borderStyle = .none
+        f.autocorrectionType = .no
+        f.autocapitalizationType = .none
+        f.smartDashesType = .no
+        f.smartQuotesType = .no
+        f.font = UIFont.systemFont(ofSize: 1)
+        f.onDeleteWhenEmpty = { [weak self] in
+            self?.sendFbKey(FbKey.backspace)
+        }
+        stage.addSubview(f)
+        keyboardField = f
+        NotificationCenter.default.addObserver(
+            forName: UITextField.textDidChangeNotification,
+            object: f,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncTextFromField()
+        }
+        return f
+    }
+
+    /// Park the anchor on the caret so the IME's candidate UI opens next to the
+    /// field the engine is drawing.
+    private func positionKeyboardField() {
+        guard let f = keyboardField, let r = lastImeRect else { return }
+        f.frame = gameView.rectInPoints(r[0], r[1], r[2], r[3])
+    }
+
+    /// The keyboard overlays the game, and shrinking the picture to fit above it
+    /// makes the scene unreadable, so slide the stage up only as far as the caret
+    /// needs: the row being typed into clears the keyboard and nothing resizes.
+    private func updateCaretPan() {
+        guard keyboardActive, let r = lastImeRect else {
+            stage.transform = .identity
+            return
+        }
+        let caret = gameView.rectInPoints(r[0], r[1], r[2], r[3])
+        let visibleBottom = view.bounds.height - keyboardHeight
+        let shift = max(CGFloat(0), caret.maxY + Self.caretClearance - visibleBottom)
+        stage.transform = CGAffineTransform(translationX: 0, y: -shift)
+    }
+
+    @objc private func keyboardFrameChanged(_ note: Notification) {
+        guard let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?
+            .cgRectValue else { return }
+        let inView = view.convert(end, from: nil)
+        keyboardHeight = max(0, view.bounds.height - inView.minY)
+        updateCaretPan()
+    }
+
+    @objc private func keyboardWillHide(_ note: Notification) {
+        keyboardHeight = 0
+        updateCaretPan()
+    }
+
+    /// The field carries the in-composition (marked) text plus what the player has
+    /// settled.  The settled part is diffed against what was already forwarded and
+    /// handed to the runtime (additions as text, removals as backspaces); the
+    /// marked part stays with the IME, which shows its own candidates.
+    private func syncTextFromField() {
+        guard keyboardActive, let handle, let f = keyboardField else { return }
+        let markedStart = (f as? UITextInput).flatMap { input in
+            input.markedTextRange.map { input.offset(from: input.beginningOfDocument, to: $0.start) }
+        }
+        let utf16 = Array((f.text ?? "").utf16)
+        let committed = String(decoding: utf16.prefix(markedStart ?? utf16.count), as: UTF16.self)
+        forwardCommitted(committed, to: handle)
+        if markedStart == nil && !committed.isEmpty {
+            f.text = ""
+            imeCommittedPrefix = ""
+        }
+    }
+
+    private func forwardCommitted(_ committed: String, to handle: OpaquePointer) {
+        guard committed != imeCommittedPrefix else { return }
+        if committed.hasPrefix(imeCommittedPrefix) {
+            sendText(String(committed.dropFirst(imeCommittedPrefix.count)))
+        } else if imeCommittedPrefix.hasPrefix(committed) {
+            for _ in 0..<(imeCommittedPrefix.count - committed.count) {
+                sendFbKey(FbKey.backspace)
+            }
+        } else {
+            let newChars = Array(committed)
+            let oldChars = Array(imeCommittedPrefix)
+            var common = 0
+            while common < newChars.count && common < oldChars.count && newChars[common] == oldChars[common] {
+                common += 1
+            }
+            for _ in 0..<(imeCommittedPrefix.count - common) {
+                sendFbKey(FbKey.backspace)
+            }
+            sendText(String(committed.dropFirst(common)))
+        }
+        imeCommittedPrefix = committed
+    }
+
+    private func sendText(_ text: String) {
+        guard !text.isEmpty, let handle else { return }
+        text.withCString { game_fb_text(handle, $0) }
+    }
+
+    /// One runtime keypress as a down/up pair.
+    private func sendFbKey(_ code: UInt32) {
+        guard let handle else { return }
+        game_fb_key(handle, code, 1)
+        game_fb_key(handle, code, 0)
+    }
+
+    private func hideKeyboard() {
+        guard keyboardActive else { return }
+        keyboardActive = false
+        lastImeRect = nil
+        imeCommittedPrefix = ""
+        keyboardField?.resignFirstResponder()
+        keyboardField?.text = ""
+        stage.transform = .identity
     }
 
     @objc private func exitTapped() {
@@ -347,6 +581,19 @@ final class FramebufferPlayerViewController: UIViewController {
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+}
+
+// MARK: - Soft-keyboard text delegate
+
+extension FramebufferPlayerViewController: UITextFieldDelegate {
+    /// The keyboard's return key settles any open composition before this fires,
+    /// so what is left is to hand the runtime the Enter that confirms the field.
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.text = ""
+        imeCommittedPrefix = ""
+        sendFbKey(FbKey.enter)
+        return true
+    }
 }
 
 struct FramebufferPlayerContainer: UIViewControllerRepresentable {

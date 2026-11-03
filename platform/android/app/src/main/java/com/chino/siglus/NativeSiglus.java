@@ -67,5 +67,20 @@ public final class NativeSiglus {
     /** Forward a raw key code to the engine (0x1B = Escape, the game's cancel/back key). */
     public static native void keyDown(long handle, int keyCode);
     public static native void keyUp(long handle, int keyCode);
+    /**
+     * Committed IME text (already converted), UTF-8. Sent straight to the
+     * focused editbox; ignored when the scene does not want text.
+     */
+    public static native void textInput(long handle, String text);
+    /**
+     * IME in-composition (pre-edit) text with its caret range, or null to end
+     * or cancel the current composition.
+     */
+    public static native void imePreedit(long handle, String text, int cursorStart, int cursorEnd);
+    /**
+     * Caret rect {x, y, w, h} in surface pixels when the scene wants a soft
+     * keyboard, or null when no text input is active.
+     */
+    public static native int[] imeArea(long handle);
     public static native void destroy(long handle);
 }

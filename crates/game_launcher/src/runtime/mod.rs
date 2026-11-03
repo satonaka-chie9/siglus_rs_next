@@ -84,6 +84,17 @@ pub trait FramebufferGame {
     fn wheel(&mut self, up: bool);
     fn key(&mut self, key: GameKey, pressed: bool);
     fn text(&mut self, text: &str);
+    /// Caret rect `(x, y, w, h)` in frame pixels while the game wants typed
+    /// text, so a mobile host knows when to show a soft keyboard and where to
+    /// anchor it.
+    fn ime_area(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+    /// Text already in the field the caret is in. Soft keyboards ask for the
+    /// surrounding text and quietly drop deletions when they see none.
+    fn ime_text(&self) -> String {
+        String::new()
+    }
     /// Whether the host should draw its own pointer.
     fn cursor_visible(&self) -> bool {
         true

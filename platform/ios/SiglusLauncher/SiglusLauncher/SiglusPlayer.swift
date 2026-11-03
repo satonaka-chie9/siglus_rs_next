@@ -49,6 +49,28 @@ private func siglus_ios_right_button(_ handle: UnsafeMutableRawPointer?, _ press
 @_silgen_name("siglus_ios_wheel")
 private func siglus_ios_wheel(_ handle: UnsafeMutableRawPointer?, _ deltaY: Int32) -> Void
 
+@_silgen_name("siglus_ios_text_input")
+private func siglus_ios_text_input(_ handle: UnsafeMutableRawPointer?, _ textUtf8: UnsafePointer<CChar>?) -> Void
+
+@_silgen_name("siglus_ios_ime_preedit")
+private func siglus_ios_ime_preedit(
+    _ handle: UnsafeMutableRawPointer?,
+    _ textUtf8: UnsafePointer<CChar>?,
+    _ cursorStart: Int32,
+    _ cursorEnd: Int32
+) -> Void
+
+@_silgen_name("siglus_ios_key_down")
+private func siglus_ios_key_down(_ handle: UnsafeMutableRawPointer?, _ keyCode: Int32) -> Void
+
+@_silgen_name("siglus_ios_key_up")
+private func siglus_ios_key_up(_ handle: UnsafeMutableRawPointer?, _ keyCode: Int32) -> Void
+
+/// 1 while a focused editbox wants the soft keyboard; then `outXywh` receives
+/// the caret rect in logical game coordinates.
+@_silgen_name("siglus_ios_ime_area")
+private func siglus_ios_ime_area(_ handle: UnsafeMutableRawPointer?, _ outXywh: UnsafeMutablePointer<Int32>?) -> Int32
+
 typealias SiglusMessageboxCallback = @convention(c) (
     UnsafeMutableRawPointer?,
     UInt64,
@@ -347,6 +369,27 @@ final class SiglusMetalView: UIView {
     }
 }
 
+// MARK: - Soft-keyboard anchor
+
+/// A 1px invisible text field that owns the keyboard while an in-game editbox
+/// has focus.  The engine draws and stores the editbox text itself, so the
+/// field is only the responder the system keyboard (and its Japanese conversion)
+/// talks to: the player diffs its content, forwards what changed to the VM, and
+/// empties it again.  A delete on the empty field is what the soft keyboard's
+/// backspace becomes.
+final class SiglusKeyboardField: UITextField {
+    var onDeleteWhenEmpty: (() -> Void)?
+
+    override func deleteBackward() {
+        let marked = (self as? UITextInput)?.markedTextRange
+        if (text ?? "").isEmpty && marked == nil {
+            onDeleteWhenEmpty?()
+            return
+        }
+        super.deleteBackward()
+    }
+}
+
 // MARK: - UIViewController that owns the engine + CADisplayLink
 
 final class SiglusPlayerViewController: UIViewController {
@@ -364,6 +407,19 @@ final class SiglusPlayerViewController: UIViewController {
     private var logicalSize: (UInt32, UInt32) = (1280, 720)
     private var viewportPx: (UInt32, UInt32, UInt32, UInt32) = (0, 0, 1, 1)
     private var viewportPoints: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    // ---- Soft keyboard (editbox text input) ----
+    private var keyboardField: SiglusKeyboardField?
+    private var keyboardActive = false
+    /// Last caret rect the engine asked for, in logical game coordinates.
+    private var lastImeRect: (x: Int, y: Int, w: Int, h: Int)?
+    /// Field content already forwarded to the engine as committed text.
+    private var imeCommittedPrefix = ""
+    /// Pre-edit (in-composition) text currently mirrored into the engine.
+    private var imePreeditText = ""
+    /// VK-style codes expected by `siglus_ios_key_down` (0x08 backspace, 0x0D enter).
+    static let engineKeyBackspace: Int32 = 0x08
+    static let engineKeyEnter: Int32 = 0x0D
 
     init(gameRoot: String, onExit: @escaping () -> Void) {
         self.gameRoot = gameRoot
@@ -427,6 +483,9 @@ final class SiglusPlayerViewController: UIViewController {
                 siglus_ios_resize_viewport(handle, wPx, hPx, viewportPx.0, viewportPx.1, viewportPx.2, viewportPx.3)
             }
         }
+        if keyboardActive {
+            positionKeyboardField()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -444,6 +503,7 @@ final class SiglusPlayerViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        hideKeyboard()
         stopDisplayLink()
     }
 
@@ -564,6 +624,9 @@ final class SiglusPlayerViewController: UIViewController {
         } else if status != 0 {
             print("[SIGLUS_IOS_ERROR] swift engine step failed status=\(status); keeping player open for diagnostics")
             stopDisplayLink()
+        } else {
+            // Pumped: whether an editbox owns focus now decides the keyboard state.
+            updateKeyboardVisibility()
         }
     }
 
@@ -617,6 +680,171 @@ final class SiglusPlayerViewController: UIViewController {
         }
     }
 
+    // MARK: - Soft keyboard
+
+    private func ensureKeyboardField() -> SiglusKeyboardField {
+        if let f = keyboardField { return f }
+        let f = SiglusKeyboardField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        f.delegate = self
+        f.backgroundColor = .clear
+        f.textColor = .clear
+        f.tintColor = .clear
+        f.borderStyle = .none
+        f.autocorrectionType = .no
+        f.autocapitalizationType = .none
+        f.smartDashesType = .no
+        f.smartQuotesType = .no
+        f.font = UIFont.systemFont(ofSize: 1)
+        f.onDeleteWhenEmpty = { [weak self] in
+            self?.sendEngineKey(SiglusPlayerViewController.engineKeyBackspace)
+        }
+        view.addSubview(f)
+        keyboardField = f
+        NotificationCenter.default.addObserver(
+            forName: UITextField.textDidChangeNotification,
+            object: f,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncTextFromField()
+        }
+        return f
+    }
+
+    /// Ask the engine every frame whether a focused editbox wants text input,
+    /// and raise or lower the keyboard to match.
+    private func updateKeyboardVisibility() {
+        guard let handle else { return }
+        var rect: [Int32] = [0, 0, 0, 0]
+        let wants = siglus_ios_ime_area(handle, &rect) != 0
+        if wants {
+            let w = Int(max(1, rect[2]))
+            let h = Int(max(1, rect[3]))
+            let moved = lastImeRect.map {
+                $0.x != Int(rect[0]) || $0.y != Int(rect[1]) || $0.w != w || $0.h != h
+            } ?? true
+            lastImeRect = (Int(rect[0]), Int(rect[1]), w, h)
+            if !keyboardActive {
+                keyboardActive = true
+                imeCommittedPrefix = ""
+                imePreeditText = ""
+                let f = ensureKeyboardField()
+                f.text = ""
+                positionKeyboardField()
+                f.becomeFirstResponder()
+            } else if moved {
+                positionKeyboardField()
+            }
+        } else if keyboardActive {
+            hideKeyboard()
+        }
+    }
+
+    /// Map the caret rect (logical game coordinates) through the aspect-fit
+    /// viewport so the conversion UI anchors near the editbox itself.
+    private func positionKeyboardField() {
+        guard let f = keyboardField, let r = lastImeRect else { return }
+        let sx = Double(viewportPoints.width) / Double(max(1, logicalSize.0))
+        let sy = Double(viewportPoints.height) / Double(max(1, logicalSize.1))
+        let x = viewportPoints.minX + Double(r.x) * sx
+        let y = viewportPoints.minY + Double(r.y) * sy
+        f.frame = CGRect(
+            x: x, y: y,
+            width: max(1.0, Double(r.w) * sx),
+            height: max(1.0, Double(r.h) * sy)
+        )
+    }
+
+    private func hideKeyboard() {
+        guard keyboardActive else { return }
+        keyboardActive = false
+        lastImeRect = nil
+        if let f = keyboardField {
+            if !imePreeditText.isEmpty {
+                siglus_ios_ime_preedit(handle, nil, -1, -1)
+            }
+            f.resignFirstResponder()
+            f.text = ""
+        }
+        imePreeditText = ""
+        imeCommittedPrefix = ""
+    }
+
+    /// The field carries the in-composition (marked) text plus what the user has
+    /// settled.  The settled part is diffed against what was already forwarded
+    /// and sent to the VM (additions as committed text, removals as backspaces);
+    /// the marked part is mirrored as the engine-side preedit.  Once a
+    /// composition settles, the field is emptied again.
+    private func syncTextFromField() {
+        guard keyboardActive, let handle, let f = keyboardField else { return }
+        let full = f.text ?? ""
+        var markedText: String?
+        var markedStart: Int?
+        if let input = f as? UITextInput,
+           let markedRange = input.markedTextRange,
+           let marked = input.text(in: markedRange), !marked.isEmpty {
+            markedText = marked
+            markedStart = input.offset(from: input.beginningOfDocument, to: markedRange.start)
+        }
+        let utf16 = Array(full.utf16)
+        let committed = String(
+            decoding: Array(utf16.prefix(min(markedStart ?? utf16.count, utf16.count))),
+            as: UTF16.self
+        )
+        forwardCommitted(committed, to: handle)
+
+        let preedit = markedText ?? ""
+        if preedit != imePreeditText {
+            if preedit.isEmpty {
+                siglus_ios_ime_preedit(handle, nil, -1, -1)
+            } else {
+                let n = Int32(preedit.utf16.count)
+                preedit.withCString { siglus_ios_ime_preedit(handle, $0, n, n) }
+            }
+            imePreeditText = preedit
+        }
+
+        if markedText == nil && !committed.isEmpty {
+            f.text = ""
+            imeCommittedPrefix = ""
+        }
+    }
+
+    private func forwardCommitted(_ committed: String, to handle: UnsafeMutableRawPointer) {
+        guard committed != imeCommittedPrefix else { return }
+        if committed.hasPrefix(imeCommittedPrefix) {
+            let tail = String(committed.dropFirst(imeCommittedPrefix.count))
+            if !tail.isEmpty {
+                tail.withCString { siglus_ios_text_input(handle, $0) }
+            }
+        } else if imeCommittedPrefix.hasPrefix(committed) {
+            for _ in 0..<(imeCommittedPrefix.count - committed.count) {
+                sendEngineKey(SiglusPlayerViewController.engineKeyBackspace)
+            }
+        } else {
+            let newChars = Array(committed)
+            let oldChars = Array(imeCommittedPrefix)
+            var common = 0
+            while common < newChars.count && common < oldChars.count && newChars[common] == oldChars[common] {
+                common += 1
+            }
+            for _ in 0..<(imeCommittedPrefix.count - common) {
+                sendEngineKey(SiglusPlayerViewController.engineKeyBackspace)
+            }
+            let tail = String(committed.dropFirst(common))
+            if !tail.isEmpty {
+                tail.withCString { siglus_ios_text_input(handle, $0) }
+            }
+        }
+        imeCommittedPrefix = committed
+    }
+
+    /// One VM keypress as a down/up pair; codes are VK values (0x08, 0x0D).
+    private func sendEngineKey(_ code: Int32) {
+        guard let handle else { return }
+        siglus_ios_key_down(handle, code)
+        siglus_ios_key_up(handle, code)
+    }
+
     // MARK: - Fullscreen / orientation (mobile semantics)
 
     override var prefersStatusBarHidden: Bool { true }
@@ -624,6 +852,24 @@ final class SiglusPlayerViewController: UIViewController {
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+}
+
+// MARK: - Soft-keyboard text delegate
+
+extension SiglusPlayerViewController: UITextFieldDelegate {
+    /// The keyboard's return key: anything still in composition is settled by
+    /// the IME itself before this fires, so the remaining job is to hand the VM
+    /// the Enter that confirms the editbox, like the desktop Return key.
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        if !imePreeditText.isEmpty {
+            siglus_ios_ime_preedit(handle, nil, -1, -1)
+            imePreeditText = ""
+        }
+        textField.text = ""
+        imeCommittedPrefix = ""
+        sendEngineKey(SiglusPlayerViewController.engineKeyEnter)
+        return true
+    }
 }
 
 // MARK: - SwiftUI bridge

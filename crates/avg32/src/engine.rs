@@ -172,6 +172,18 @@ impl Avg32Engine {
         self.sys.text_input(text);
     }
 
+    /// Caret rect of an open text box, in frame pixels (see
+    /// [`System::ime_area`]). Used to anchor a mobile soft keyboard.
+    pub fn ime_area(&self) -> Option<(i32, i32, i32, i32)> {
+        self.sys.ime_area()
+    }
+
+    /// Text already in the open text box, for hosts that tell the IME what it
+    /// is editing (see [`System::ime_area`]).
+    pub fn ime_text(&self) -> String {
+        self.sys.ime_text()
+    }
+
     /// Mouse wheel: up opens and scrolls back the message backlog.
     pub fn wheel(&mut self, up: bool) {
         self.sys.wheel(up);

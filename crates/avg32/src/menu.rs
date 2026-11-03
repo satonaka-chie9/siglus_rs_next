@@ -6,7 +6,7 @@
 //! buffers, so closing them leaves the game screen untouched.
 
 use crate::nls;
-use crate::system::{HostRequest, Key, System};
+use crate::system::{HostRequest, Key, NameInput, System};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
@@ -585,6 +585,91 @@ pub fn name_input_key(sys: &mut System, key: Key) {
     }
 }
 
+/// Layout of the modal name-entry dialog, shared by the drawing and by the
+/// soft-keyboard caret query.
+struct NamePanel {
+    rect: [i32; 4],
+    /// `(field index, [x1, y1, x2, y2])` of every field the dialog shows.
+    fields: Vec<(usize, [i32; 4])>,
+    /// Row the "Enter: OK" hint is drawn from.
+    footer: i32,
+}
+
+fn name_panel(input: &NameInput) -> NamePanel {
+    let rows = input
+        .indices
+        .iter()
+        .filter(|index| **index > 0)
+        .count()
+        .max(1) as i32;
+    let height = rows * ROW * 2 + ROW + 16;
+    let left = (640 - PANEL_WIDTH) / 2;
+    let top = (480 - height) / 2;
+    let mut fields = Vec::new();
+    let mut row = top + 8;
+    for field in 0..2 {
+        if input.indices[field] <= 0 {
+            continue;
+        }
+        row += ROW;
+        fields.push((field, [left + 12, row, left + PANEL_WIDTH - 12, row + ROW]));
+        row += ROW;
+    }
+    NamePanel {
+        rect: [left, top, left + PANEL_WIDTH, top + height],
+        fields,
+        footer: row,
+    }
+}
+
+/// Width the dialog's text renderer advances for `value`.
+fn caret_advance(value: &str) -> i32 {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii() {
+                (TEXT / 2 + 1) as i32
+            } else {
+                TEXT as i32
+            }
+        })
+        .sum()
+}
+
+/// Caret rect `(x, y, w, h)` in frame pixels of the field being edited, or
+/// `None` when no editable text box is open.
+/// Text already in the focused name-input field, empty when none is open.
+pub fn name_input_text_value(sys: &System) -> String {
+    let Some(input) = sys.name_input.as_ref() else {
+        return String::new();
+    };
+    input.values[input.focus.min(1)].clone()
+}
+
+pub fn name_input_ime_area(sys: &System) -> Option<(i32, i32, i32, i32)> {
+    let input = sys.name_input.as_ref()?;
+    // Typed text always lands in the focused field, so the caret follows it too.
+    let focus = input.focus.min(1);
+    if let Some(inline) = &input.inline_box {
+        // The in-scene box (`0x61:01`) only edits once the script has given it
+        // a string variable to write into.
+        inline.target?;
+        let [x1, y1, x2, y2] = inline.rect;
+        let caret = (x1 + 2 + caret_advance(&input.values[focus])).min(x2 - 2);
+        return Some((caret, y1, 1, y2 - y1 + 1));
+    }
+    let (_, [x1, y1, _, y2]) = name_panel(input)
+        .fields
+        .into_iter()
+        .find(|(field, _)| *field == focus)?;
+    Some((
+        x1 + 4 + caret_advance(&input.values[focus]),
+        y1,
+        1,
+        y2 - y1,
+    ))
+}
+
 // ---- backlog ----------------------------------------------------------------------
 
 pub fn backlog_key(sys: &mut System, key: Key) {
@@ -823,44 +908,18 @@ pub fn draw_overlays(sys: &mut System, rgba: &mut [u8]) {
             text(sys, rgba, x1 + 2, y2 - 4, &caret, foreground);
             return;
         }
-        let rows = input
-            .indices
-            .iter()
-            .filter(|index| **index > 0)
-            .count()
-            .max(1) as i32;
-        let height = rows * ROW * 2 + ROW + 16;
-        let (left, top) = ((640 - PANEL_WIDTH) / 2, (480 - height) / 2);
-        fill(
-            rgba,
-            left,
-            top,
-            left + PANEL_WIDTH,
-            top + height,
-            [16, 24, 48],
-            230,
-        );
-        let mut row = top + 8;
-        for field in 0..2 {
-            if input.indices[field] <= 0 {
-                continue;
-            }
-            text(
-                sys,
-                rgba,
-                left + 12,
-                row + ROW - 5,
-                &input.titles[field],
-                [200, 200, 255],
-            );
-            row += ROW;
+        let panel = name_panel(&input);
+        let [left, top, right, bottom] = panel.rect;
+        fill(rgba, left, top, right, bottom, [16, 24, 48], 230);
+        for (field, [x1, y1, x2, y2]) in panel.fields {
+            text(sys, rgba, x1, y1 - 5, &input.titles[field], [200, 200, 255]);
             let focused = field == input.focus.min(1);
             fill(
                 rgba,
-                left + 12,
-                row,
-                left + PANEL_WIDTH - 12,
-                row + ROW,
+                x1,
+                y1,
+                x2,
+                y2,
                 if focused { [64, 80, 140] } else { [40, 48, 80] },
                 255,
             );
@@ -869,16 +928,47 @@ pub fn draw_overlays(sys: &mut System, rgba: &mut [u8]) {
             } else {
                 input.values[field].clone()
             };
-            text(sys, rgba, left + 16, row + ROW - 5, &value, [255, 255, 255]);
-            row += ROW;
+            text(sys, rgba, x1 + 4, y2 - 5, &value, [255, 255, 255]);
         }
         text(
             sys,
             rgba,
             left + 12,
-            row + ROW - 2,
+            panel.footer + ROW - 2,
             "Enter: OK",
             [160, 160, 160],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_panel_lays_out_every_field() {
+        let panel = name_panel(&NameInput {
+            indices: [1, 2],
+            ..Default::default()
+        });
+        assert_eq!(panel.rect, [140, 177, 500, 303]);
+        assert_eq!(
+            panel.fields,
+            vec![(0, [152, 207, 488, 229]), (1, [152, 251, 488, 273])]
+        );
+        assert_eq!(
+            name_panel(&NameInput {
+                indices: [1, 0],
+                ..Default::default()
+            })
+            .fields,
+            vec![(0, [152, 229, 488, 251])]
+        );
+    }
+
+    #[test]
+    fn caret_advance_matches_the_text_renderer() {
+        assert_eq!(caret_advance("ab"), 18);
+        assert_eq!(caret_advance("あa"), 25);
     }
 }
