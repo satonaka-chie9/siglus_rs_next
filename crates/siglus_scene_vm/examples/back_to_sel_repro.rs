@@ -6,6 +6,8 @@
 //!     <project dir> --scan
 //! cargo run --release --features virtual-clock --example back_to_sel_repro -- \
 //!     <project dir> --scene <name>
+//! cargo run --release --features virtual-clock --example back_to_sel_repro -- \
+//!     <project dir> --map <map scene> [z]
 //! ```
 use std::path::PathBuf;
 use std::time::Duration;
@@ -724,6 +726,202 @@ fn syscom_replay(project: PathBuf, scene: String) -> Result<()> {
     Ok(())
 }
 
+fn find_object_pos(vm: &SceneVm<'static>, prefix: &str) -> Option<(i32, i32)> {
+    fn recur(
+        vm: &SceneVm<'static>,
+        obj: &siglus_scene_vm::runtime::globals::ObjectState,
+        prefix: &str,
+    ) -> Option<(i64, i64)> {
+        if obj.used
+            && obj
+                .file_name
+                .as_deref()
+                .is_some_and(|name| name.starts_with(prefix))
+        {
+            let x = obj.lookup_int_prop(&vm.ctx.ids, vm.ctx.ids.obj_x)?;
+            let y = obj.lookup_int_prop(&vm.ctx.ids, vm.ctx.ids.obj_y)?;
+            return Some((x, y));
+        }
+        obj.runtime
+            .child_objects
+            .iter()
+            .find_map(|child| recur(vm, child, prefix))
+    }
+    for form in vm.ctx.globals.stage_forms.values() {
+        for objs in form.object_lists.values() {
+            for obj in objs {
+                if let Some(pos) = recur(vm, obj, prefix) {
+                    return Some((pos.0 as i32, pos.1 as i32));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn click_and_hold(
+    vm: &mut SceneVm<'static>,
+    flow: &mut HostFlow,
+    x: i32,
+    y: i32,
+    hold: u32,
+) -> Result<()> {
+    vm.ctx.on_mouse_move(x, y);
+    vm.ctx.on_mouse_down(VmMouseButton::Left);
+    for _ in 0..hold {
+        step_frame(vm, flow)?;
+    }
+    vm.ctx.on_mouse_up(VmMouseButton::Left);
+    Ok(())
+}
+
+/// Replay Summer Pockets' map selection: show `99_マップ選択`'s map, pick a
+/// destination, then raise BACK from the destination and check the map shows
+/// up again and can be picked a second time.
+fn map_replay(project: PathBuf, scene: String, z: i32) -> Result<()> {
+    let pack = load_pack(&project)?;
+    let scn_no = pack
+        .find_scene_no(&scene)
+        .with_context(|| format!("scene not found: {scene}"))?;
+    let chunk = pack.scn_data_slice(scn_no)?;
+    let chunk: &'static [u8] = Box::leak(chunk.to_vec().into_boxed_slice());
+    let mut stream = SceneStream::new_with_string_codec(chunk, pack.string_codec)?;
+    stream.jump_to_z_label(z.max(0) as usize)?;
+    let mut ctx = CommandContext::new(project);
+    let append = ctx.globals.append_dir.clone();
+    ctx.install_scene_metadata(&append, &pack)?;
+    ctx.screen_w = 1920;
+    ctx.screen_h = 1080;
+    let mut vm = SceneVm::with_config(VmConfig::from_env(), stream, ctx);
+    vm.install_initial_scene_pck(pack, append);
+    vm.cfg.max_steps = 1_000_000;
+    vm.restart_scene_name(&scene, z)?;
+    let mut flow = HostFlow::new();
+
+    let mut map_ready = false;
+    for frame in 0..8000u32 {
+        step_frame(&mut vm, &mut flow)?;
+        if vm.is_halted() {
+            println!(
+                "FAIL: halted at scene={:?} line={}",
+                vm.current_scene_name(),
+                vm.current_line_no()
+            );
+            return Ok(());
+        }
+        if vm.current_scene_name().as_deref() == Some("__sys_map")
+            && vm.current_line_no() == 547
+            && find_object_pos(&vm, "__sys_map_cbtn01").is_some()
+        {
+            map_ready = true;
+            println!("frame {frame}: map selectable at line {}", vm.current_line_no());
+            break;
+        }
+    }
+    if !map_ready {
+        println!(
+            "FAIL: map never became selectable (scene={:?} line={})",
+            vm.current_scene_name(),
+            vm.current_line_no()
+        );
+        return Ok(());
+    }
+
+    // The map's own hit test samples the portrait at (mouse - object pos), so
+    // aim at the middle of the 132x132 character button.
+    let Some((cx, cy)) = find_object_pos(&vm, "__sys_map_cbtn01") else {
+        println!("FAIL: __sys_map_cbtn01 not found");
+        return Ok(());
+    };
+    let (x, y) = (cx + 66, cy + 66);
+    println!("clicking cbtn01 object at ({cx},{cy}) -> ({x},{y})");
+    click_and_hold(&mut vm, &mut flow, x, y, 4)?;
+
+    let mut destination = None;
+    for frame in 0..1500u32 {
+        step_frame(&mut vm, &mut flow)?;
+        let name = vm.current_scene_name().map(str::to_owned).unwrap_or_default();
+        if name != "__sys_map" && !name.starts_with("99_マップ選択") {
+            println!("frame {frame}: reached destination {name:?} line={}", vm.current_line_no());
+            destination = Some(name);
+            break;
+        }
+        if frame % 250 == 0 {
+            println!("  waiting for destination: scene={name:?} line={}", vm.current_line_no());
+        }
+    }
+    let Some(destination) = destination else {
+        println!("FAIL: map click never entered a destination scene");
+        return Ok(());
+    };
+
+    for _ in 0..30 {
+        step_frame(&mut vm, &mut flow)?;
+    }
+    println!(
+        "before BACK: scene={:?} line={} has_sel_point={}",
+        vm.current_scene_name(),
+        vm.current_line_no(),
+        vm.has_sel_point()
+    );
+    vm.ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
+        kind: SyscomPendingProcKind::ReturnToSel,
+        warning: false,
+        se_play: false,
+        fade_out: false,
+        leave_msgbk: false,
+        save_id: 0,
+    });
+
+    let mut back_to_map = false;
+    for frame in 0..1500u32 {
+        step_frame(&mut vm, &mut flow)?;
+        if vm.is_halted() {
+            break;
+        }
+        if vm.current_scene_name().as_deref() == Some("__sys_map")
+            && vm.current_line_no() == 547
+            && find_object_pos(&vm, "__sys_map_cbtn01").is_some()
+        {
+            back_to_map = true;
+            println!("frame {frame}: BACK restored the map at line {}", vm.current_line_no());
+            break;
+        }
+    }
+    if !back_to_map {
+        println!(
+            "FAIL: BACK did not restore the selectable map (scene={:?} line={} delta={destination:?})",
+            vm.current_scene_name(),
+            vm.current_line_no()
+        );
+        return Ok(());
+    }
+
+    // The restored map must accept a fresh pick, exactly like before BACK.
+    let Some((cx, cy)) = find_object_pos(&vm, "__sys_map_cbtn01") else {
+        println!("FAIL: restored map has no __sys_map_cbtn01");
+        return Ok(());
+    };
+    click_and_hold(&mut vm, &mut flow, cx + 66, cy + 66, 4)?;
+    let mut picked_again = None;
+    for _ in 0..1500u32 {
+        step_frame(&mut vm, &mut flow)?;
+        let name = vm.current_scene_name().map(str::to_owned).unwrap_or_default();
+        if name != "__sys_map" && !name.starts_with("99_マップ選択") {
+            picked_again = Some(name);
+            break;
+        }
+    }
+    match picked_again {
+        Some(name) if name == destination => {
+            println!("PASS: BACK restored the map and it picked {name:?} again");
+        }
+        Some(name) => println!("PARTIAL: restored map picked {name:?} instead of {destination:?}"),
+        None => println!("FAIL: restored map did not accept a pick"),
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let project = PathBuf::from(args.next().context("usage: back_to_sel_repro <project> [--scan|--scene NAME]")?);
@@ -739,6 +937,11 @@ fn main() -> Result<()> {
         Some("--syscom") => {
             let scene = args.next().context("missing scene name")?;
             syscom_replay(project, scene)?;
+        }
+        Some("--map") => {
+            let scene = args.next().context("missing scene name")?;
+            let z: i32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+            map_replay(project, scene, z)?;
         }
         other => anyhow::bail!("unknown mode {other:?}"),
     }

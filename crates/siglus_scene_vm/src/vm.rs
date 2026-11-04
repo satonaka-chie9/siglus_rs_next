@@ -451,6 +451,9 @@ pub struct SceneVm<'a> {
     scene_stack: Vec<SceneExecFrame<'a>>,
     save_point: Option<VmResumePoint<'a>>,
     sel_point_stack: Vec<SelPointEntry<'a>>,
+    // C++ `m_sel_save_stock`: STACK_SELPOINT stores a copy of the last
+    // savepoint here, DROP_SELPOINT appends it to the history.
+    sel_save_stock: Option<crate::original_save::OriginalLocalSaveEnvelope>,
     // Resume point captured while a SELBTN choice menu is displayed (the
     // script is blocked mid-command, PC already advanced past the SELBTN
     // call).  RETURN_TO_SEL must replay the command dispatch, not continue
@@ -1017,6 +1020,7 @@ impl<'a> SceneVm<'a> {
             scene_stack: Vec::new(),
             save_point: None,
             sel_point_stack: Vec::new(),
+            sel_save_stock: None,
             selbtn_open_point: None,
             selbtn_wait_seen: false,
             current_scene_no: None,
@@ -1079,6 +1083,7 @@ impl<'a> SceneVm<'a> {
             scene_stack: Vec::new(),
             save_point: None,
             sel_point_stack: Vec::new(),
+            sel_save_stock: None,
             selbtn_open_point: None,
             selbtn_wait_seen: false,
             current_scene_no: None,
@@ -3993,6 +3998,7 @@ impl<'a> SceneVm<'a> {
         self.save_point = None;
         self.ctx.local_save_snapshot = None;
         self.clear_sel_points();
+        self.sel_save_stock = None;
         self.selbtn_wait_seen = false;
         self.current_scene_no = Some(scene_no);
         self.current_scene_name = Some(scene_name.to_string());
@@ -4140,6 +4146,28 @@ impl<'a> SceneVm<'a> {
             resume: Some(resume),
             snapshot: Some(snapshot),
         }
+    }
+
+    /// The stream copy of `m_local_save`: the state frozen by the last
+    /// SAVEPOINT or by the automatic savepoint taken at every message-block
+    /// start. C++ `tnm_copy_local_save_to_sel_save()` copies exactly this,
+    /// never the live runtime.
+    fn local_save_envelope(&self) -> Option<crate::original_save::OriginalLocalSaveEnvelope> {
+        let snapshot = self.ctx.local_save_snapshot.as_ref()?;
+        if snapshot.local_stream.is_empty() {
+            return None;
+        }
+        Some(crate::original_save::OriginalLocalSaveEnvelope {
+            save_id: snapshot.save_id,
+            append_dir: snapshot.append_dir.clone(),
+            append_name: snapshot.append_name.clone(),
+            title: snapshot.save_scene_title.clone(),
+            message: String::new(),
+            full_message: snapshot.save_full_msg.clone(),
+            local_stream: snapshot.local_stream.clone(),
+            local_ex_stream: snapshot.local_ex_stream.clone(),
+            sel_saves: Vec::new(),
+        })
     }
 
     /// Record one choice generation. Only the newest entry keeps its live
@@ -13117,6 +13145,10 @@ impl<'a> SceneVm<'a> {
         self.selbtn_wait_seen = false;
         self.save_point = None;
         self.ctx.local_save_snapshot = None;
+        // C++ restores this from the file's stock stream; the metadata our
+        // history needs is not in that stream, and a DROP right after a load
+        // must not publish an unrelated older stock.
+        self.sel_save_stock = None;
         self.ctx.begin_runtime_load_apply();
         let snapshot = self.parse_original_local_stream(&local_stream)?;
         self.parse_original_local_ex_stream(&local_ex_stream)?;
@@ -13726,12 +13758,21 @@ impl<'a> SceneVm<'a> {
                 Ok(true)
             }
             constants::elm_value::GLOBAL_SELPOINT => {
-                let entry = SelPointEntry {
-                    resume: Some(self.make_resume_point()),
-                    snapshot: None,
-                };
-                self.clear_sel_points();
-                self.push_sel_entry(entry);
+                // C++ `tnm_set_sel_point()` stores a copy of `m_local_save`,
+                // i.e. the last SAVEPOINT / message-block snapshot. Capturing
+                // the live state instead resumed *after* `selpoint()`, which
+                // in Summer Pockets' `__sys_map` is already past the map
+                // decision: BACK skipped the selection screen and jumped
+                // straight back into the destination scene.
+                if let Some(snapshot) = self.local_save_envelope() {
+                    // The game's sel_save_cnt is 1, so the new point replaces
+                    // the previous generation.
+                    self.clear_sel_points();
+                    self.push_sel_entry(SelPointEntry {
+                        resume: None,
+                        snapshot: Some(snapshot),
+                    });
+                }
                 Ok(true)
             }
             constants::elm_value::GLOBAL_CLEAR_SELPOINT => {
@@ -13745,15 +13786,25 @@ impl<'a> SceneVm<'a> {
                 Ok(true)
             }
             constants::elm_value::GLOBAL_STACK_SELPOINT => {
-                let entry = SelPointEntry {
-                    resume: Some(self.make_resume_point()),
-                    snapshot: None,
-                };
-                self.push_sel_entry(entry);
+                // C++ `tnm_stack_sel_point()`: m_sel_save_stock = m_local_save.
+                self.sel_save_stock = self.local_save_envelope();
+                self.ctx.globals.syscom.sel_save_stock_stream = self
+                    .sel_save_stock
+                    .as_ref()
+                    .map(|entry| entry.local_stream.clone())
+                    .unwrap_or_default();
                 Ok(true)
             }
             constants::elm_value::GLOBAL_DROP_SELPOINT => {
-                let _ = self.sel_point_stack.pop();
+                // C++ `tnm_drop_sel_point()`: append the stock copy to the
+                // history, then reset the stock.
+                if let Some(snapshot) = self.sel_save_stock.take() {
+                    self.push_sel_entry(SelPointEntry {
+                        resume: None,
+                        snapshot: Some(snapshot),
+                    });
+                }
+                self.ctx.globals.syscom.sel_save_stock_stream.clear();
                 Ok(true)
             }
             _ => Ok(false),
@@ -16887,5 +16938,103 @@ mod selbtn_return_to_sel_tests {
             "the history stays bounded"
         );
         assert_eq!(vm.ctx.globals.syscom.sel_save_ids.len(), SEL_POINT_DEPTH);
+    }
+
+    fn stream_head(stream: &[u8]) -> (String, i32, i32) {
+        let mut rd = crate::original_save::OriginalStreamReader::new(stream);
+        (
+            rd.string().expect("scene name"),
+            rd.i32().expect("line no"),
+            rd.i32().expect("pc"),
+        )
+    }
+
+    fn sel_stream_head(entry: &SelPointEntry<'_>) -> (String, i32, i32) {
+        let snapshot = entry.snapshot.as_ref().expect("snapshot entry");
+        stream_head(&snapshot.local_stream)
+    }
+
+    fn run_global(vm: &mut SceneVm<'static>, opcode: i32) {
+        vm.exec_builtin_global_control(opcode, 0, &[])
+            .expect("global command");
+    }
+
+    #[test]
+    fn selpoint_copies_the_last_savepoint_instead_of_the_live_state() {
+        let mut vm = vm_with_open_choices();
+        vm.current_scene_no = Some(7);
+        vm.current_scene_name = Some("__sys_map".to_string());
+        vm.current_line_no = 89;
+        vm.build_local_save_snapshot();
+        let saved_head = stream_head(
+            &vm.ctx
+                .local_save_snapshot
+                .as_ref()
+                .unwrap()
+                .local_stream
+                .clone(),
+        );
+        let save_id = vm.ctx.local_save_snapshot.as_ref().unwrap().save_id;
+
+        // The script runs on past savepoint() and reaches selpoint(), exactly
+        // like __sys_map after the player picked a destination.
+        vm.current_line_no = 727;
+        vm.int_stack.push(42);
+
+        run_global(&mut vm, constants::elm_value::GLOBAL_SELPOINT);
+
+        assert!(vm.has_sel_point(), "selpoint must commit a choice point");
+        assert_eq!(vm.sel_point_stack.len(), 1, "the game keeps one generation");
+        let entry = &vm.sel_point_stack[0];
+        assert!(
+            entry.resume.is_none(),
+            "SELPOINT must copy m_local_save, not the live state"
+        );
+        let head = sel_stream_head(entry);
+        assert_eq!(head, saved_head, "the copy is the savepoint stream");
+        assert_eq!(
+            head.1, 89,
+            "BACK must resume at the savepoint, not past selpoint()"
+        );
+        assert_eq!(
+            entry.snapshot.as_ref().unwrap().save_id,
+            save_id,
+            "the copy keeps m_local_save's save id"
+        );
+    }
+
+    #[test]
+    fn selpoint_without_a_savepoint_records_nothing_like_the_original() {
+        let mut vm = vm_with_open_choices();
+        vm.ctx.local_save_snapshot = None;
+        run_global(&mut vm, constants::elm_value::GLOBAL_SELPOINT);
+        assert!(
+            !vm.has_sel_point(),
+            "C++ tnm_set_sel_save ignores an empty local save"
+        );
+    }
+
+    #[test]
+    fn stack_and_drop_selpoint_copy_the_savepoint_not_the_live_state() {
+        let mut vm = vm_with_open_choices();
+        vm.current_scene_name = Some("__sys_map".to_string());
+        vm.current_line_no = 89;
+        vm.build_local_save_snapshot();
+
+        // STACK captures the savepoint, then the script advances and takes a
+        // newer savepoint before DROP publishes the stock.
+        run_global(&mut vm, constants::elm_value::GLOBAL_STACK_SELPOINT);
+        vm.current_line_no = 546;
+        vm.build_local_save_snapshot();
+        run_global(&mut vm, constants::elm_value::GLOBAL_DROP_SELPOINT);
+
+        assert!(vm.has_sel_point(), "DROP publishes the stock");
+        assert!(vm.sel_save_stock.is_none(), "DROP resets the stock");
+        let entry = vm.sel_point_stack.last().expect("stock entry");
+        assert_eq!(
+            sel_stream_head(entry).1,
+            89,
+            "the published copy is the stacked savepoint"
+        );
     }
 }
