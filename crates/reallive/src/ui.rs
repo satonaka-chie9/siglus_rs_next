@@ -246,7 +246,9 @@ fn navigate(machine: &mut Machine, overlay: &mut Overlay) -> Option<Option<usize
     result
 }
 
-/// Number of save slots offered by the built-in menus.
+/// The number of save slots the game declares, as scripts see it through
+/// `GET_SAVE_MAX` and the save-order opcodes. A game that draws its own save
+/// screen sizes that screen from this, so it is kept exactly as declared.
 pub fn slot_count(machine: &Machine) -> i32 {
     machine
         .gameexe
@@ -256,8 +258,16 @@ pub fn slot_count(machine: &Machine) -> i32 {
         .clamp(1, 1000)
 }
 
-/// Save/load slot list.
-/// The quick-save slot: the one after the numbered slots.
+/// Rows offered by the built-in save/load menu.
+///
+/// The declared count is what the original save dialog reserved, not a limit
+/// the engine needs: this menu is the whole list, so it always offers a full
+/// three-digit range. Only the numbering scripts see stays as declared.
+pub fn menu_slot_count(machine: &Machine) -> i32 {
+    slot_count(machine).max(999)
+}
+
+/// The quick-save slot: the one after the numbered slots scripts see.
 pub fn quick_slot(machine: &Machine) -> i32 {
     slot_count(machine)
 }
@@ -271,7 +281,7 @@ pub struct SlotMenu {
 impl SlotMenu {
     pub fn new(machine: &Machine, kind: SlotMenuKind) -> Self {
         let saving = matches!(kind, SlotMenuKind::Save | SlotMenuKind::ChooseSave);
-        let rows = (0..slot_count(machine))
+        let rows = (0..menu_slot_count(machine))
             .map(|slot| match crate::save::slot_header(machine, slot) {
                 Some(header) => Row {
                     text: format!(
