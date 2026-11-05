@@ -3930,7 +3930,9 @@ impl CommandContext {
         if self.update_editbox_drag_selection() {
             return;
         }
-        if let Some(idx) = self.selbtn_hit_index(x, y) {
+        if self.selbtn_story_form_owns_input()
+            && let Some(idx) = self.selbtn_hit_index(x, y)
+        {
             if let Some(pressed) = self.globals.selbtn.pressed_index {
                 let inside = pressed == idx;
                 if self.globals.selbtn.pressed_inside != inside {
@@ -3944,7 +3946,10 @@ impl CommandContext {
             }
             return;
         }
-        if self.globals.selbtn.pressed_index.is_some() && self.globals.selbtn.pressed_inside {
+        if self.selbtn_story_form_owns_input()
+            && self.globals.selbtn.pressed_index.is_some()
+            && self.globals.selbtn.pressed_inside
+        {
             self.globals.selbtn.pressed_inside = false;
             self.sync_selbtn_item_selection();
         }
@@ -6636,6 +6641,21 @@ impl CommandContext {
             && !sel.capture_now_flag
     }
 
+    /// The choice items are drawn on the normal story stage form, so an
+    /// EXCALL-owned scene (save / load / config, or any script farcall) sits
+    /// on top of them.  The stock button manager dispatches input to the top
+    /// form only; without this check the selector behind the menu still took
+    /// the menu's press/release pair and decided a choice while the player was
+    /// saving (Summer Pockets returns from SAVE with the first choice made).
+    fn selbtn_story_form_owns_input(&self) -> bool {
+        let story_form = if self.ids.form_global_stage != 0 {
+            self.ids.form_global_stage
+        } else {
+            crate::runtime::forms::codes::FORM_GLOBAL_STAGE
+        };
+        self.active_button_stage_form_id() == Some(story_form)
+    }
+
     fn deliver_selbtn_result(&mut self) {
         if self.globals.selbtn.result_delivered {
             return;
@@ -7150,6 +7170,9 @@ impl CommandContext {
         if !self.globals.selbtn.started {
             return false;
         }
+        if !self.selbtn_story_form_owns_input() {
+            return false;
+        }
         if !self.selbtn_accepts_input() {
             return true;
         }
@@ -7187,6 +7210,9 @@ impl CommandContext {
 
     fn handle_selbtn_mouse_down(&mut self, b: input::VmMouseButton) -> bool {
         if !self.globals.selbtn.started {
+            return false;
+        }
+        if !self.selbtn_story_form_owns_input() {
             return false;
         }
         if !self.selbtn_accepts_input() {
@@ -7231,6 +7257,16 @@ impl CommandContext {
             || self.globals.selbtn.decide_anime_type > 0
             || self.globals.selbtn.close_anime_type > 0;
         if !selection_active {
+            return false;
+        }
+        if !self.selbtn_story_form_owns_input() {
+            // A press the selector took before the EXCALL scene opened must
+            // not decide the choice when the menu owns the release.
+            if self.globals.selbtn.pressed_index.take().is_some() {
+                self.globals.selbtn.pressed_inside = false;
+                self.sync_selbtn_item_selection();
+                return true;
+            }
             return false;
         }
         match b {
@@ -17657,6 +17693,91 @@ mod selection_screen_ui_input_tests {
         assert!(
             ctx.globals.syscom.pending_proc.is_none(),
             "the cancel must consume the right-click, not open the menu"
+        );
+    }
+
+    /// An EXCALL-owned menu scene (save / load / config) is drawn above the
+    /// story stage form, so its clicks must not reach the choice selector
+    /// behind it.  Summer Pockets used to return from SAVE with the first
+    /// choice already decided because the save slot click landed on it.
+    fn open_excall_menu_over_choice(ctx: &mut CommandContext) {
+        ctx.excall_state.ex_call_flag = true;
+        ctx.excall_state.ready = true;
+    }
+
+    #[test]
+    fn a_menu_click_must_not_decide_the_choice_behind_it() {
+        let mut ctx = bar_ctx();
+        open_choice_menu(&mut ctx);
+        open_excall_menu_over_choice(&mut ctx);
+
+        ctx.on_mouse_move(400, 330);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.input.next_frame();
+        ctx.on_mouse_up(VmMouseButton::Left);
+
+        assert!(
+            ctx.globals.selbtn.started,
+            "the choice behind the save menu must stay open"
+        );
+        assert_eq!(
+            ctx.globals.selbtn.decide_sel_no,
+            -1,
+            "a click owned by the menu must not decide a choice"
+        );
+    }
+
+    #[test]
+    fn a_menu_enter_key_must_not_decide_the_choice_behind_it() {
+        let mut ctx = bar_ctx();
+        open_choice_menu(&mut ctx);
+        open_excall_menu_over_choice(&mut ctx);
+
+        ctx.on_key_down(input::VmKey::Enter);
+        ctx.input.next_frame();
+        ctx.on_key_up(input::VmKey::Enter);
+
+        assert!(
+            ctx.globals.selbtn.started,
+            "the choice behind the save menu must stay open"
+        );
+        assert_eq!(
+            ctx.globals.selbtn.decide_sel_no,
+            -1,
+            "a key owned by the menu must not decide a choice"
+        );
+    }
+
+    #[test]
+    fn the_save_menu_button_still_gets_clicks_over_a_choice() {
+        // The mirror image of the guard: a press on the same spot must reach
+        // the menu's own stage form instead of being dropped.
+        let mut ctx = bar_ctx();
+        open_choice_menu(&mut ctx);
+        open_excall_menu_over_choice(&mut ctx);
+        let (x, y) = ui_button(&mut ctx, 300, 300, 400, 60, TNM_SYSCOM_TYPE_SAVE);
+
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.input.next_frame();
+        ctx.on_mouse_up(VmMouseButton::Left);
+
+        assert!(
+            ctx.globals.selbtn.started,
+            "the click belongs to the menu, not the choice"
+        );
+        assert!(
+            ctx.globals.pending_button_actions.iter().any(|action| {
+                matches!(
+                    action.kind,
+                    globals::PendingButtonActionKind::Syscom {
+                        sys_type: TNM_SYSCOM_TYPE_SAVE,
+                        ..
+                    }
+                )
+            }),
+            "the save menu button must receive its click, got {:?}",
+            ctx.globals.pending_button_actions
         );
     }
 }

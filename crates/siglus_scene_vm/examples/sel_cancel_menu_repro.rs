@@ -1,11 +1,16 @@
 //! Scratch tool: does a right-click on the selection (SELBTN) screen still open
-//! the system menu (save / load / config)?
+//! the system menu (save / load / config), and does the save menu keep its own
+//! clicks instead of feeding them to the story choice behind it?
 //!
 //! ```text
 //! cargo run --release --features virtual-clock --example sel_cancel_menu_repro -- \
-//!     <project dir> --scene <name>
-//! cargo run --release --features virtual-clock --example sel_cancel_menu_repro -- \
 //!     <project dir> --scan
+//! cargo run --release --features virtual-clock --example sel_cancel_menu_repro -- \
+//!     <project dir> --buttons <scene>
+//! cargo run --release --features virtual-clock --example sel_cancel_menu_repro -- \
+//!     <project dir> --rightclick <scene>
+//! cargo run --release --features virtual-clock --example sel_cancel_menu_repro -- \
+//!     <project dir> --save <scene>
 //! ```
 //!
 //! The harness pumps the VM with the same proc flow the desktop host uses, stops
@@ -557,11 +562,89 @@ fn run_right_click(project: PathBuf, scene: String) -> Result<()> {
     Ok(())
 }
 
+/// Open the save menu over the choice (the persistent bar's save button raises
+/// `OpenSave`), then click a spot that belongs to both the save scene and a
+/// story choice.  The selector must not decide while the menu EXCALL owns the
+/// input; otherwise the player returns from saving with a choice already made.
+fn run_save_click(project: PathBuf, scene: String) -> Result<()> {
+    let (mut vm, mut flow) = setup(project, scene)?;
+    if !advance_to_selection(&mut vm, &mut flow)? {
+        return Ok(());
+    }
+    let choices: Vec<(i32, i32, String)> = vm
+        .ctx
+        .globals
+        .selbtn
+        .choices
+        .iter()
+        .map(|c| {
+            let (x, y) = c.pos;
+            let (w, h) = c.size;
+            (x as i32 + w.max(1) as i32 / 2, y as i32 + h.max(1) as i32 / 2, c.text.clone())
+        })
+        .collect();
+    println!("choice centers: {choices:?}");
+
+    vm.ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
+        kind: SyscomPendingProcKind::OpenSave,
+        warning: false,
+        se_play: false,
+        fade_out: false,
+        leave_msgbk: false,
+        save_id: 0,
+    });
+    for _ in 0..120 {
+        step_frame(&mut vm, &mut flow)?;
+    }
+    println!(
+        "save menu: scene={:?} ex_call_flag={} ready={} selbtn.started={}",
+        vm.current_scene_name(),
+        vm.ctx.excall_state.ex_call_flag,
+        vm.ctx.excall_state.ready,
+        vm.ctx.globals.selbtn.started,
+    );
+    let menu_buttons = on_screen_buttons(&vm);
+    println!(
+        "buttons over the choice: {}",
+        menu_buttons
+            .iter()
+            .map(|b| format!("{}(sys={} @{},{})", b.file, b.sys_type, b.x, b.y))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+
+    let &(x, y, ref text) = choices.first().context("no choices")?;
+    println!("clicking over the save menu at ({x},{y}), which is also choice {text:?}");
+    vm.ctx.on_mouse_move(x, y);
+    vm.ctx.on_mouse_down(VmMouseButton::Left);
+    for _ in 0..3 {
+        step_frame(&mut vm, &mut flow)?;
+    }
+    vm.ctx.on_mouse_up(VmMouseButton::Left);
+    for _ in 0..10 {
+        step_frame(&mut vm, &mut flow)?;
+    }
+    println!(
+        "after the click: scene={:?} selbtn.started={} decide_sel_no={} result={} pressed={:?}",
+        vm.current_scene_name(),
+        vm.ctx.globals.selbtn.started,
+        vm.ctx.globals.selbtn.decide_sel_no,
+        vm.ctx.globals.selbtn.result,
+        vm.ctx.globals.selbtn.pressed_index,
+    );
+    if vm.ctx.globals.selbtn.decide_sel_no >= 0 {
+        println!("FAIL: the menu click decided choice {}", vm.ctx.globals.selbtn.decide_sel_no);
+    } else {
+        println!("PASS: the menu click did not reach the story choice");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let project = PathBuf::from(
         args.next()
-            .context("usage: sel_cancel_menu_repro <project> [--scan|--scene NAME|--buttons NAME|--rightclick NAME]")?,
+            .context("usage: sel_cancel_menu_repro <project> [--scan|--scene NAME|--buttons NAME|--rightclick NAME|--save NAME]")?,
     );
     match args.next().as_deref() {
         Some("--scan") => {
@@ -575,6 +658,10 @@ fn main() -> Result<()> {
         Some("--rightclick") => {
             let scene = args.next().context("missing scene name")?;
             run_right_click(project, scene)?;
+        }
+        Some("--save") => {
+            let scene = args.next().context("missing scene name")?;
+            run_save_click(project, scene)?;
         }
         other => anyhow::bail!("unknown mode {other:?}"),
     }
