@@ -1338,6 +1338,17 @@ impl KoeEngine {
         self.inner.stop_slot(0, fade_time_ms)
     }
 
+    /// Start a voice from already-decoded WAV bytes so state-restore tests can
+    /// observe the slot without a real KOE file or audio device.
+    #[cfg(test)]
+    pub(crate) fn start_decoded_wav_for_test(
+        &mut self,
+        audio: &mut AudioHub,
+        wav: Vec<u8>,
+    ) -> Result<()> {
+        self.finish_koe_start(audio, 0, "", wav)
+    }
+
     pub fn is_playing_any(&mut self) -> bool {
         self.pending_decode.is_some() || self.inner.is_playing_any()
     }

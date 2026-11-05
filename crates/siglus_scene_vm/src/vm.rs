@@ -4260,6 +4260,12 @@ impl<'a> SceneVm<'a> {
             };
             entry.clone()
         };
+        // A SELPOINT is script state only, so the voice that was playing when
+        // BACK was pressed belongs to the line being abandoned.  The snapshot
+        // branch stops it while re-applying the local stream's SOUND record
+        // (read_cpp_sound); the live resume branch has to do it here or the
+        // old voice keeps talking over the replayed choice.
+        let _ = self.ctx.koe.stop(None);
         if let Some(resume) = entry.resume {
             self.restore_resume_point(resume);
             self.sync_sel_save_ids();
@@ -16600,6 +16606,30 @@ mod selbtn_return_to_sel_tests {
         out
     }
 
+    /// 100 ms of 16-bit mono silence.  `start_in_slot` records the slot even
+    /// when the test host has no audio device; a valid header keeps the decode
+    /// path working on hosts that do.
+    fn test_wav() -> Vec<u8> {
+        const SAMPLE_RATE: u32 = 8000;
+        const SAMPLES: u32 = 800;
+        let data_len = SAMPLES * 2;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 0);
+        out
+    }
+
     fn vm_with_open_choices() -> SceneVm<'static> {
         let chunk = Box::leak(empty_scene_chunk().into_boxed_slice());
         let stream = SceneStream::new(chunk).expect("empty scene stream");
@@ -16644,6 +16674,32 @@ mod selbtn_return_to_sel_tests {
             "BACK must re-display the choice menu, not resume past the selection"
         );
         assert!(vm.is_blocked(), "restored menu must keep the script blocked");
+    }
+
+    #[test]
+    fn return_to_sel_stops_the_voice_from_the_abandoned_line() {
+        let mut vm = vm_with_open_choices();
+        vm.tick_frame().expect("tick");
+        vm.ctx.request_sel_point_with_result(0);
+        vm.tick_frame().expect("tick");
+        assert!(vm.has_sel_point(), "decide must commit a sel point");
+
+        // A voice line read after the choice point is still playing when the
+        // player presses BACK.
+        vm.ctx
+            .koe
+            .start_decoded_wav_for_test(&mut vm.ctx.audio, test_wav())
+            .expect("start the test voice");
+        assert!(
+            vm.ctx.koe.is_playing_any(),
+            "the test voice must be playing before BACK"
+        );
+
+        assert!(vm.restore_last_sel_point(), "BACK must find the sel point");
+        assert!(
+            !vm.ctx.koe.is_playing_any(),
+            "BACK must stop the voice of the line it abandons"
+        );
     }
 
     #[test]
