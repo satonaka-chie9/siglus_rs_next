@@ -2909,6 +2909,13 @@ impl UiRuntime {
         self.mwnd.msg.text_dirty = true;
         self.mwnd.msg.visible_chars = 0;
         self.mwnd.msg.reveal_base = 0;
+        // A deferred CLEAR only belongs to the wait that requested it. If a new
+        // block is displayed while no wait is active, a left-over action would
+        // erase this fresh message when some later wait ends (the background
+        // would stay visible with no line and only the voice playing).
+        if !self.mwnd.msg.waiting {
+            self.mwnd.msg.clear_on_wait_end = MessageWaitClearAction::None;
+        }
         // Start the reveal clock for this initial text chunk. Subsequent PRINT
         // chunks update the clock again via append_message(), matching
         // C_elm_mwnd::set_last_moji_disp_time().
@@ -3086,8 +3093,18 @@ impl UiRuntime {
         if self.mwnd.msg.reveal_start.is_some() && message_speed_ms(script, syscom).is_some() {
             return true;
         }
-        if self.mwnd.msg.waiting && !self.message_fully_revealed() {
-            return true;
+        if self.mwnd.msg.waiting {
+            if !self.message_fully_revealed() {
+                return true;
+            }
+            // A finished line has no animation left, but auto mode (and the
+            // script-set instant-message flag) advances it from tick_frame()
+            // through auto_advance_due(). The event-driven host must keep
+            // ticking until that advance happens, otherwise it falls asleep on
+            // the last message while BGM/KOE keep playing.
+            if auto_mode_enabled(script, syscom) || script.msg_nowait {
+                return true;
+            }
         }
         if self.mwnd.key_icon.appear {
             let pat_cnt = if self.mwnd.key_icon.mode == 1 {
@@ -3166,7 +3183,7 @@ impl UiRuntime {
         if script.msg_nowait {
             return true;
         }
-        let auto_mode = script.auto_mode_flag || syscom.auto_mode.onoff;
+        let auto_mode = auto_mode_enabled(script, syscom);
         if !auto_mode {
             return false;
         }
@@ -4740,6 +4757,10 @@ impl UiRuntime {
         self.sys.bg_sprite = Some(sprite_id);
         sprite_id
     }
+}
+
+fn auto_mode_enabled(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> bool {
+    script.auto_mode_flag || syscom.auto_mode.onoff
 }
 
 fn auto_mode_timing(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> (i64, i64) {

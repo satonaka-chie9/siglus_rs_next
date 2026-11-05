@@ -1420,7 +1420,22 @@ impl CommandContext {
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
     fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting {
+        if !allow {
+            return false;
+        }
+        if !self.ui.mwnd.msg.waiting {
+            // The proc-side MESSAGE_KEY_WAIT and the UI-side "waiting" flag are
+            // normally kept in lockstep. If a path clears the UI message while
+            // the wait still holds MESSAGE_KEY_WAIT, every later click would be
+            // swallowed by a wait that can never consume it (the picture shows
+            // the background with no text and only audio keeps going). Release
+            // the orphaned wait instead of deadlocking.
+            if self.wait.message_key_waiting() {
+                self.wait.finish_message_key_wait();
+                // Drop the deferred CLEAR that belonged to the vanished block
+                // so it cannot erase the next message when it is displayed.
+                let _ = self.ui.end_wait_message();
+            }
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
@@ -17416,6 +17431,125 @@ mod selbtn_continuous_frame_tests {
         assert!(ctx.needs_continuous_frame());
         ctx.globals.selbtn.capture_now_flag = false;
         assert!(!ctx.needs_continuous_frame());
+    }
+}
+
+#[cfg(test)]
+mod auto_mode_continuous_frame_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn auto_mode_keeps_a_fully_revealed_message_wait_ticking() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        assert!(!ctx.needs_continuous_frame());
+
+        // PP/R: MESSAGE_WAIT is promoted to MESSAGE_KEY_WAIT once the line has
+        // been fully revealed.
+        ctx.wait.wait_message_reveal_then_key();
+        assert!(ctx.wait.finish_message_reveal());
+        assert!(ctx.wait.message_key_waiting());
+        ctx.ui.mwnd.msg.text = Some("テスト".to_string());
+        ctx.ui.mwnd.msg.visible_chars = 3;
+        ctx.ui.mwnd.msg.text_dirty = false;
+        ctx.ui.mwnd.msg.waiting = true;
+
+        // With auto mode off a finished line is idle until the player clicks.
+        assert!(!ctx.needs_continuous_frame());
+
+        // Auto mode advances the line from tick_frame() through
+        // auto_advance_due(). The event-driven host has to keep ticking, or it
+        // sleeps on the finished line while BGM/KOE keep playing.
+        ctx.globals.script.auto_mode_flag = true;
+        assert!(ctx.needs_continuous_frame());
+
+        // The syscom auto toggle behaves the same as the script flag.
+        ctx.globals.script.auto_mode_flag = false;
+        ctx.globals.syscom.auto_mode.onoff = true;
+        assert!(ctx.needs_continuous_frame());
+
+        // A line still being revealed is continuous regardless of auto mode.
+        ctx.ui.mwnd.msg.visible_chars = 1;
+        ctx.globals.syscom.auto_mode.onoff = false;
+        assert!(ctx.needs_continuous_frame());
+
+        // Once everything settled the host may sleep again.
+        ctx.ui.mwnd.msg.visible_chars = 3;
+        assert!(!ctx.needs_continuous_frame());
+    }
+
+    #[test]
+    fn auto_mode_releases_a_fully_revealed_message_key_wait() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.ui.set_message("テスト".to_string());
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_message_reveal_then_key();
+        assert!(ctx.wait.finish_message_reveal());
+        ctx.ui.reveal_message_now();
+        assert!(ctx.wait.message_key_waiting());
+        assert!(ctx.ui.mwnd.msg.waiting);
+
+        // C++ tnm_is_auto_mode() reads the syscom toggle as well, so the frame
+        // tick must advance the line even though no key arrives.
+        ctx.globals.syscom.auto_mode.onoff = true;
+        ctx.globals.script.auto_mode_moji_wait = 0;
+        ctx.globals.script.auto_mode_min_wait = 0;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        ctx.tick_frame();
+        assert!(!ctx.wait.message_key_waiting());
+        assert!(!ctx.ui.mwnd.msg.waiting);
+    }
+}
+
+#[cfg(test)]
+mod message_key_wait_recovery_tests {
+    use super::*;
+    use crate::runtime::input::VmMouseButton;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_click_releases_an_orphaned_message_key_wait() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.wait.wait_message_reveal_then_key();
+        assert!(ctx.wait.finish_message_reveal());
+        assert!(ctx.wait.message_key_waiting());
+
+        // UI-side message state vanished while the proc-side wait is still
+        // held. Without a recovery the wait could never be consumed and every
+        // later click would be swallowed (picture frozen on the background
+        // while the audio threads keep running).
+        assert!(!ctx.ui.mwnd.msg.waiting);
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+
+        assert!(!ctx.wait.message_key_waiting());
+        assert!(!ctx.wait.waiting_for_key());
+        assert!(!ctx.wait_poll());
+    }
+
+    #[test]
+    fn a_new_message_drops_a_stale_deferred_clear() {
+        use crate::runtime::ui::MessageWaitClearAction;
+
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.ui.request_clear_message_on_wait_end();
+        ctx.ui.set_message("前の行".to_string());
+        assert_eq!(
+            ctx.ui.mwnd.msg.clear_on_wait_end,
+            MessageWaitClearAction::None,
+            "a clear left over from a finished wait must not erase a fresh line"
+        );
+
+        // While the wait that owns it is still active the action is kept and
+        // is applied by advance_message_wait().
+        ctx.ui.request_clear_message_on_wait_end();
+        ctx.ui.mwnd.msg.waiting = true;
+        ctx.ui.set_message("次の行".to_string());
+        assert_eq!(
+            ctx.ui.mwnd.msg.clear_on_wait_end,
+            MessageWaitClearAction::Clear
+        );
     }
 }
 

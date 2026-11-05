@@ -603,6 +603,10 @@ struct App {
     cursor_hidden: bool,
     last_mouse_move: Instant,
     redraw_count: u32,
+    /// Last time the about-to-sleep safety net forced a redraw for a runnable
+    /// script proc. Rate-limits the recovery so a pathological state cannot
+    /// turn into an unthrottled render loop.
+    last_stall_wake: Option<Instant>,
     frame_dirty: bool,
     script_needs_pump: bool,
     script_resume_after_redraw: bool,
@@ -828,6 +832,7 @@ impl App {
             cursor_hidden: false,
             last_mouse_move: Instant::now(),
             redraw_count: 0,
+            last_stall_wake: None,
             frame_dirty: true,
             script_needs_pump: true,
             script_resume_after_redraw: false,
@@ -5017,6 +5022,32 @@ impl ApplicationHandler for App {
             self.frame_dirty = false;
             elwt.set_control_flow(ControlFlow::Wait);
         } else {
+            // Safety net: the event-driven host must never go to sleep while a
+            // runnable SCRIPT proc is still on top of the proc stack. A missed
+            // wakeup here freezes the presented picture (black or a background
+            // without its message text) while the audio threads keep playing,
+            // and nothing recovers it until the next window event.
+            let runnable_script = !self.paused
+                && matches!(self.flow.top().map(|p| p.ty), Some(ProcType::Script))
+                && self
+                    .vm
+                    .as_mut()
+                    .map(|vm| !vm.is_blocked())
+                    .unwrap_or(false);
+            let retry_allowed = self
+                .last_stall_wake
+                .map(|at| at.elapsed() >= Duration::from_millis(100))
+                .unwrap_or(true);
+            if runnable_script && retry_allowed {
+                self.last_stall_wake = Some(Instant::now());
+                log::error!(
+                    "frame loop about to sleep with a runnable script proc; scheduling a redraw"
+                );
+                self.frame_dirty = true;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
             elwt.set_control_flow(ControlFlow::Wait);
         }
     }
