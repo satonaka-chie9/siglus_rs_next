@@ -125,6 +125,14 @@ pub struct InputState {
     pub mouse_y: i32,
     mouse_position_valid: bool,
 
+    /// Extra logical pixels added around every UI hit rect while input comes
+    /// from a finger instead of a pointer. A finger covers roughly a 9 mm
+    /// disc, and Siglus layouts size their syscom text for a mouse: KRMN's
+    /// SAVE/LOAD/Q.LOAD labels are only ~19 logical px tall, which is about
+    /// 1 mm on a phone, so taps that look on-target miss the sprite rect.
+    /// Touch hosts set this from the device density; desktop input keeps 0.
+    pub hit_slop: i32,
+
     wheel_delta: i32,
 
     /// Last key-down event since start.
@@ -146,6 +154,7 @@ impl Default for InputState {
             mouse_x: -1,
             mouse_y: -1,
             mouse_position_valid: false,
+            hit_slop: 0,
             wheel_delta: 0,
             last_key_down: None,
             last_mouse_down: None,

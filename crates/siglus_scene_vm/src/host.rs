@@ -207,6 +207,10 @@ pub struct SiglusHost {
     paused: bool,
     pending_exit: bool,
     last_step: Option<Instant>,
+    /// True for hosts whose pointer is a finger (Android/iOS). `touch()` then
+    /// widens every UI hit rect by a density-derived slop, because Siglus
+    /// layouts size their syscom text for a precise mouse cursor.
+    touch_input: bool,
 }
 
 fn find_scene_pck_for_host(project_dir: &Path) -> Result<PathBuf> {
@@ -286,6 +290,7 @@ impl SiglusHost {
             paused: false,
             pending_exit: false,
             last_step: None,
+            touch_input: false,
         })
     }
 
@@ -473,6 +478,10 @@ impl SiglusHost {
     }
 
     pub fn touch(&mut self, phase: i32, x: f64, y: f64) {
+        if self.touch_input {
+            let slop = self.touch_hit_slop();
+            self.vm.ctx.input.hit_slop = slop;
+        }
         self.mouse_move(x, y);
         match phase {
             0 => self.mouse_down(VmMouseButton::Left),
@@ -480,6 +489,35 @@ impl SiglusHost {
             2 | 3 => self.mouse_up(VmMouseButton::Left),
             _ => {}
         }
+    }
+
+    /// Marks this host as finger-driven. From then on `touch()` widens every
+    /// UI hit rect so a fingertip does not have to land on the exact sprite.
+    pub fn set_touch_input(&mut self, enabled: bool) {
+        self.touch_input = enabled;
+        if !enabled {
+            self.vm.ctx.input.hit_slop = 0;
+        }
+    }
+
+    /// A fingertip is about 9 mm across, but Siglus layouts are authored for a
+    /// mouse: KRMN's syscom bar labels (SAVE/LOAD/Q.LOAD/...) are only ~19
+    /// logical px tall, roughly 1 mm on a phone, so a tap that looks centred
+    /// still misses the sprite rect. 12 dp per side is the usual minimum touch
+    /// tolerance; it is converted into the VM's logical space through the
+    /// renderer's density and the aspect-fit viewport so a scaled-down tablet
+    /// gets the same physical margin.
+    fn touch_hit_slop(&self) -> i32 {
+        const TOUCH_SLOP_DP: f32 = 12.0;
+        let (density, viewport_w) = {
+            let renderer = self.renderer.borrow();
+            (renderer.scale_factor().max(1.0), renderer.surface_viewport().2)
+        };
+        let (logical_w, _) = self.logical_size();
+        let logical_per_surface = logical_w as f32 / viewport_w.max(1) as f32;
+        (TOUCH_SLOP_DP * density * logical_per_surface)
+            .round()
+            .clamp(6.0, 36.0) as i32
     }
 
     pub fn key_down(&mut self, key: VmKey) {

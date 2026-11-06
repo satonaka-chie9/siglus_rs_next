@@ -2497,6 +2497,8 @@ impl CommandContext {
         }
         let mx = self.input.mouse_x;
         let my = self.input.mouse_y;
+        // Touch hosts widen every button rect by this much; 0 for a mouse.
+        let hit_slop = self.input.hit_slop;
         let play_hover_sound = match self.last_button_hover_sound_pos {
             Some((last_x, last_y)) if last_x == mx && last_y == my => false,
             Some(_) => true,
@@ -2614,8 +2616,9 @@ impl CommandContext {
                             obj_idx,
                             obj,
                             None,
+                            hit_slop,
                         ) {
-                            merge_button_hit(&mut best, &mut tied, hit);
+                            merge_button_hit(&mut best, &mut tied, hit, hit_slop > 0);
                         }
                     }
 
@@ -2726,8 +2729,9 @@ impl CommandContext {
                         obj_idx,
                         obj,
                         None,
+                        hit_slop,
                     ) {
-                        merge_button_hit(&mut standalone_best, &mut standalone_tied, hit);
+                        merge_button_hit(&mut standalone_best, &mut standalone_tied, hit, hit_slop > 0);
                     }
                 }
             }
@@ -2840,8 +2844,9 @@ impl CommandContext {
                                 button_idx,
                                 obj,
                                 Some(parent),
+                                hit_slop,
                             ) {
-                                merge_button_hit(&mut standalone_best, &mut standalone_tied, hit);
+                                merge_button_hit(&mut standalone_best, &mut standalone_tied, hit, hit_slop > 0);
                             }
                         }
                         let face_len = mwnd.face_list.len();
@@ -2865,8 +2870,9 @@ impl CommandContext {
                                 face_idx,
                                 obj,
                                 Some(parent),
+                                hit_slop,
                             ) {
-                                merge_button_hit(&mut standalone_best, &mut standalone_tied, hit);
+                                merge_button_hit(&mut standalone_best, &mut standalone_tied, hit, hit_slop > 0);
                             }
                         }
                         let object_parent = apply_mwnd_window_anim_parent(
@@ -2890,8 +2896,9 @@ impl CommandContext {
                                 object_idx,
                                 obj,
                                 Some(object_parent.clone()),
+                                hit_slop,
                             ) {
-                                merge_button_hit(&mut standalone_best, &mut standalone_tied, hit);
+                                merge_button_hit(&mut standalone_best, &mut standalone_tied, hit, hit_slop > 0);
                             }
                         }
                     }
@@ -9525,10 +9532,22 @@ const TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE: i64 = 13;
 const TNM_SYSCOM_TYPE_GLOBAL_EXTRA_SWITCH: i64 = 14;
 const TNM_SYSCOM_TYPE_GLOBAL_EXTRA_MODE: i64 = 15;
 
+/// What a hit test on one registered button reports: the owner's draw
+/// order/layer and how close the tap landed to the middle of the button.
+#[derive(Debug, Clone, Copy)]
+struct ButtonHitScore {
+    sort_key: ButtonSortKey,
+    /// Logical pixels between the tap and the centre of the sprite. A touch
+    /// host ranks overlapping hits by this (see `merge_button_hit`) so the
+    /// button under the fingertip wins, not a container that merely spans it.
+    distance: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ButtonHitCandidate {
     button_no: i64,
     sort_key: ButtonSortKey,
+    hit_distance: f32,
     runtime_slot: usize,
     se_no: i64,
     was_hit: bool,
@@ -10096,14 +10115,15 @@ fn hit_test_render_sprite(
     mx: i32,
     my: i32,
     alpha_test: bool,
-) -> bool {
+    hit_slop: i32,
+) -> Option<f32> {
     if !sprite.visible || sprite.tr == 0 {
-        return false;
+        return None;
     }
     if let Some(clip) = sprite.dst_clip
         && (mx < clip.left || my < clip.top || mx >= clip.right || my >= clip.bottom)
     {
-        return false;
+        return None;
     }
     let image = sprite
         .image_id
@@ -10112,14 +10132,14 @@ fn hit_test_render_sprite(
     let img = image.as_deref();
     let emote = sprite.emote_render.as_deref();
     if img.is_none() && emote.is_none() {
-        return false;
+        return None;
     }
     let (intrinsic_w, intrinsic_h) = if let Some(img) = img {
         (img.width, img.height)
     } else if let Some(packet) = emote {
         (packet.width, packet.height)
     } else {
-        return false;
+        return None;
     };
     let (w, h) = match sprite.size_mode {
         SpriteSizeMode::Intrinsic => (intrinsic_w as f32, intrinsic_h as f32),
@@ -10130,7 +10150,7 @@ fn hit_test_render_sprite(
         SpriteFit::FullScreen => (0.0, 0.0),
     };
     if sprite.scale_x == 0.0 || sprite.scale_y == 0.0 {
-        return false;
+        return None;
     }
     let (origin_x, origin_y) = if sprite.object_anchor {
         (anchor_x, anchor_y)
@@ -10154,9 +10174,23 @@ fn hit_test_render_sprite(
     let local_x = px / sprite.scale_x + sprite.pivot_x + tex_center_x;
     let local_y = py / sprite.scale_y + sprite.pivot_y + tex_center_y;
     if !(0.0 <= local_x && local_x < w && 0.0 <= local_y && local_y < h) {
-        return false;
-    }
-    if alpha_test {
+        // A touch host widens the rect by hit_slop logical pixels so a finger
+        // tap does not have to land on the exact sprite. The slack is applied
+        // in local (unscaled) space, so a sprite drawn at half size still gets
+        // the same on-screen tolerance.
+        let slop = hit_slop.max(0) as f32;
+        let slack_x = slop / sprite.scale_x.abs().max(0.0001);
+        let slack_y = slop / sprite.scale_y.abs().max(0.0001);
+        let inside_slack = -slack_x <= local_x
+            && local_x < w + slack_x
+            && -slack_y <= local_y
+            && local_y < h + slack_y;
+        if !inside_slack {
+            return None;
+        }
+        // Outside the image itself there is no texel to alpha-test: the tap is
+        // accepted on the strength of being close to the button.
+    } else if alpha_test {
         let (sx, sy) = match sprite.src_clip {
             Some(src) => (
                 src.left.saturating_add(local_x.floor() as i32),
@@ -10172,10 +10206,16 @@ fn hit_test_render_sprite(
             false
         };
         if !opaque {
-            return false;
+            return None;
         }
     }
-    true
+    // How far the tap is from the middle of the button, in screen pixels. On a
+    // touch host the nearest button wins among overlapping hits: the syscom
+    // bar draws a full-width background button behind its icons, and that
+    // container would otherwise swallow every tap that misses a label.
+    let dx = (local_x - w * 0.5) * sprite.scale_x.abs();
+    let dy = (local_y - h * 0.5) * sprite.scale_y.abs();
+    Some(dx.hypot(dy))
 }
 
 fn hit_test_layer_sprite(
@@ -10186,11 +10226,12 @@ fn hit_test_layer_sprite(
     mx: i32,
     my: i32,
     alpha_test: bool,
-) -> bool {
+    hit_slop: i32,
+) -> Option<f32> {
     let Some(spr) = layers.layer(layer_id).and_then(|l| l.sprite(sprite_id)) else {
-        return false;
+        return None;
     };
-    hit_test_render_sprite(images, spr, mx, my, alpha_test)
+    hit_test_render_sprite(images, spr, mx, my, alpha_test, hit_slop)
 }
 
 fn object_button_sort_key(
@@ -10253,19 +10294,33 @@ fn merge_button_hit(
     best: &mut Option<ButtonHitCandidate>,
     tied: &mut bool,
     hit: ButtonHitCandidate,
+    rank_by_distance: bool,
 ) {
     match *best {
         None => {
             *best = Some(hit);
             *tied = false;
         }
-        Some(prev) if button_sort_ge(hit.sort_key, prev.sort_key) => {
-            // C_tnm_btn_mng::hit_test_proc uses >=, so equal order/layer means
-            // the later registered button wins rather than producing a tie.
-            *best = Some(hit);
-            *tied = false;
+        Some(prev) => {
+            // A mouse keeps C_tnm_btn_mng::hit_test_proc's >= rule untouched:
+            // equal order/layer means the later registered button wins.
+            //
+            // A fingertip is a disc, so a touch host also accepts taps that
+            // land near a button, and the enlarged rects of neighbouring
+            // syscom icons (and of the bar they sit on) overlap. There the
+            // nearest button wins, and equal distances keep the same >= rule.
+            let better = if rank_by_distance {
+                hit.hit_distance < prev.hit_distance
+                    || (hit.hit_distance == prev.hit_distance
+                        && button_sort_ge(hit.sort_key, prev.sort_key))
+            } else {
+                button_sort_ge(hit.sort_key, prev.sort_key)
+            };
+            if better {
+                *best = Some(hit);
+                *tied = false;
+            }
         }
-        _ => {}
     }
 }
 
@@ -10295,7 +10350,8 @@ fn object_button_effective_gfx_hit(
     mx: i32,
     my: i32,
     parent_state: Option<ParentRenderState>,
-) -> Option<ButtonSortKey> {
+    hit_slop: i32,
+) -> Option<ButtonHitScore> {
     let embedded_tree_object = obj.nested_runtime_slot.is_some();
     let disp = obj
         .lookup_int_prop(ids, ids.obj_disp)
@@ -10330,7 +10386,7 @@ fn object_button_effective_gfx_hit(
         && let Some((layer_id, sprite_id)) =
             gfx.object_sprite_binding(stage_idx, runtime_slot as i64)
     {
-        if hit_test_layer_sprite(
+        if let Some(distance) = hit_test_layer_sprite(
             images,
             layers,
             layer_id,
@@ -10338,14 +10394,12 @@ fn object_button_effective_gfx_hit(
             mx,
             my,
             obj.button.alpha_test,
+            hit_slop,
         ) {
-            return Some(object_button_sort_key(
-                ids,
-                gfx,
-                stage_idx,
-                runtime_slot,
-                obj,
-            ));
+            return Some(ButtonHitScore {
+                sort_key: object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj),
+                distance,
+            });
         }
         return None;
     }
@@ -10446,17 +10500,12 @@ fn object_button_effective_gfx_hit(
     sprite.y = (sprite.y as i64 + center_rep_y).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     sprite.z += center_rep_z as f32;
 
-    if !hit_test_render_sprite(images, &sprite, mx, my, obj.button.alpha_test) {
-        return None;
-    }
+    let distance = hit_test_render_sprite(images, &sprite, mx, my, obj.button.alpha_test, hit_slop)?;
 
-    Some(object_button_sort_key(
-        ids,
-        gfx,
-        stage_idx,
-        runtime_slot,
-        obj,
-    ))
+    Some(ButtonHitScore {
+        sort_key: object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj),
+        distance,
+    })
 }
 
 fn collect_standalone_button_decided_actions_recursive(
@@ -10757,7 +10806,7 @@ fn finalize_button_object_center_rep_to_sprite(sprite: &mut Sprite, info: &Butto
     sprite.z += info.center_rep_z as f32;
 }
 
-fn object_button_hit_sort_key_from_render(
+fn object_button_hit_score_from_render(
     images: &mut ImageManager,
     layers: &LayerManager,
     gfx: &graphics::GfxRuntime,
@@ -10770,7 +10819,8 @@ fn object_button_hit_sort_key_from_render(
     mx: i32,
     my: i32,
     parent_state: Option<ParentRenderState>,
-) -> Option<ButtonSortKey> {
+    hit_slop: i32,
+) -> Option<ButtonHitScore> {
     // C_tnm_btn_mng hit-tests every registered button first.  Dynamic/static
     // DISABLE and mwnd_btn_touch_disable are checked later by button_event();
     // they suppress the event, not physical input capture.
@@ -10812,11 +10862,13 @@ fn object_button_hit_sort_key_from_render(
             apply_parent_render_state_to_sprite(&mut rs.sprite, &dummy, &parent);
         }
         finalize_button_object_center_rep_to_sprite(&mut rs.sprite, &info);
-        if hit_test_render_sprite(images, &rs.sprite, mx, my, obj.button.alpha_test) {
+        if let Some(distance) =
+            hit_test_render_sprite(images, &rs.sprite, mx, my, obj.button.alpha_test, hit_slop)
+        {
             let sort_key = object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj);
             if sg_debug_enabled() {
                 eprintln!(
-                    "[SG_DEBUG][BUTTON_TRACE][HIT] success stage={} obj_idx={} runtime_slot={} file={:?} mx={} my={} button_no={} group_no={} group_idx={:?} action_no={} state={} hit={} pushed={} alpha_test={} sprite=({:?},{:?}) pos=({}, {}) size_mode={:?} sort={}",
+                    "[SG_DEBUG][BUTTON_TRACE][HIT] success stage={} obj_idx={} runtime_slot={} file={:?} mx={} my={} button_no={} group_no={} group_idx={:?} action_no={} state={} hit={} pushed={} alpha_test={} sprite=({:?},{:?}) pos=({}, {}) size_mode={:?} sort={} distance={}",
                     stage_idx,
                     obj_idx,
                     runtime_slot,
@@ -10836,10 +10888,11 @@ fn object_button_hit_sort_key_from_render(
                     rs.sprite.x,
                     rs.sprite.y,
                     rs.sprite.size_mode,
-                    sort_key.display_tuple()
+                    sort_key.display_tuple(),
+                    distance
                 );
             }
-            return Some(sort_key);
+            return Some(ButtonHitScore { sort_key, distance });
         }
     }
 
@@ -10855,6 +10908,7 @@ fn object_button_hit_sort_key_from_render(
             mx,
             my,
             parent_state,
+            hit_slop,
         );
     }
     None
@@ -10938,6 +10992,7 @@ fn hit_test_standalone_action_button_recursive(
     obj_idx: usize,
     obj: &mut globals::ObjectState,
     parent_state: Option<ParentRenderState>,
+    hit_slop: i32,
 ) -> Option<ButtonHitCandidate> {
     fn recurse(
         images: &mut ImageManager,
@@ -10954,6 +11009,7 @@ fn hit_test_standalone_action_button_recursive(
         obj: &mut globals::ObjectState,
         parent_state: Option<ParentRenderState>,
         inherited_owner: Option<ButtonOwnerInfo>,
+        hit_slop: i32,
     ) -> Option<ButtonHitCandidate> {
         let runtime_slot = object_runtime_slot(obj_idx, obj);
         let current_owner = if has_standalone_button_registration(obj) && !obj.base.no_event_hint {
@@ -10978,7 +11034,7 @@ fn hit_test_standalone_action_button_recursive(
         let mut tied = false;
         if let Some(owner) = effective_owner
             && !obj.base.no_event_hint
-            && let Some(sort_key) = object_button_hit_sort_key_from_render(
+            && let Some(score) = object_button_hit_score_from_render(
                 images,
                 layers,
                 gfx,
@@ -10991,11 +11047,13 @@ fn hit_test_standalone_action_button_recursive(
                 mx,
                 my,
                 parent_state.clone(),
+                hit_slop,
             )
         {
             best = Some(ButtonHitCandidate {
                 button_no: owner.button_no,
-                sort_key,
+                sort_key: score.sort_key,
+                hit_distance: score.distance,
                 runtime_slot: owner.runtime_slot,
                 se_no: owner.se_no,
                 was_hit: owner.was_hit,
@@ -11038,11 +11096,12 @@ fn hit_test_standalone_action_button_recursive(
                 child,
                 Some(cur_parent_state.clone()),
                 effective_owner,
+                hit_slop,
             ) {
                 // Native m_trp.sorter adds each ancestor's order and layer.
                 hit.sort_key.order = hit.sort_key.order.saturating_add(parent_sort.order);
                 hit.sort_key.layer = hit.sort_key.layer.saturating_add(parent_sort.layer);
-                merge_button_hit(&mut best, &mut tied, hit);
+                merge_button_hit(&mut best, &mut tied, hit, hit_slop > 0);
             }
         }
         if tied { None } else { best }
@@ -11063,6 +11122,7 @@ fn hit_test_standalone_action_button_recursive(
         obj,
         parent_state,
         None,
+        hit_slop,
     )
 }
 
@@ -11080,6 +11140,7 @@ fn hit_test_object_button_recursive(
     obj_idx: usize,
     obj: &mut globals::ObjectState,
     parent_state: Option<ParentRenderState>,
+    hit_slop: i32,
 ) -> Option<ButtonHitCandidate> {
     fn recurse(
         images: &mut ImageManager,
@@ -11096,6 +11157,7 @@ fn hit_test_object_button_recursive(
         obj: &mut globals::ObjectState,
         parent_state: Option<ParentRenderState>,
         inherited_owner: Option<ButtonOwnerInfo>,
+        hit_slop: i32,
     ) -> Option<ButtonHitCandidate> {
         let runtime_slot = object_runtime_slot(obj_idx, obj);
         let current_owner = if obj.button.enabled
@@ -11119,7 +11181,7 @@ fn hit_test_object_button_recursive(
         let mut tied = false;
         if let Some(owner) = effective_owner
             && !obj.base.no_event_hint
-            && let Some(sort_key) = object_button_hit_sort_key_from_render(
+            && let Some(score) = object_button_hit_score_from_render(
                 images,
                 layers,
                 gfx,
@@ -11132,11 +11194,13 @@ fn hit_test_object_button_recursive(
                 mx,
                 my,
                 parent_state.clone(),
+                hit_slop,
             )
         {
             best = Some(ButtonHitCandidate {
                 button_no: owner.button_no,
-                sort_key,
+                sort_key: score.sort_key,
+                hit_distance: score.distance,
                 runtime_slot: owner.runtime_slot,
                 se_no: owner.se_no,
                 was_hit: owner.was_hit,
@@ -11162,12 +11226,13 @@ fn hit_test_object_button_recursive(
                 child,
                 Some(cur_parent_state.clone()),
                 effective_owner,
+                hit_slop,
             ) {
                 // Include the dialog's layer before comparing its background
                 // button with nested YES/NO buttons, just as rendering does.
                 hit.sort_key.order = hit.sort_key.order.saturating_add(parent_sort.order);
                 hit.sort_key.layer = hit.sort_key.layer.saturating_add(parent_sort.layer);
-                merge_button_hit(&mut best, &mut tied, hit);
+                merge_button_hit(&mut best, &mut tied, hit, hit_slop > 0);
             }
         }
         if tied { None } else { best }
@@ -11188,6 +11253,7 @@ fn hit_test_object_button_recursive(
         obj,
         parent_state,
         None,
+        hit_slop,
     )
 }
 

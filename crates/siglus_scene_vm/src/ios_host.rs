@@ -87,7 +87,12 @@ unsafe fn build_host(
         )
     })?;
     let config = SiglusHostConfig::new(std::path::PathBuf::from(game_root));
-    pollster::block_on(SiglusHost::new_with_renderer(config, renderer)).map(Box::new)
+    let mut host = pollster::block_on(SiglusHost::new_with_renderer(config, renderer))?;
+    // The player only has a fingertip here: widen UI hit rects by a
+    // density-derived slop so the syscom bar and other mouse-sized buttons can
+    // actually be pressed (see SiglusHost::touch_hit_slop).
+    host.set_touch_input(true);
+    Ok(Box::new(host))
 }
 
 #[unsafe(no_mangle)]

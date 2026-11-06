@@ -2141,6 +2141,15 @@ impl App {
         ctx.screen_w = self.game_size.0;
         ctx.screen_h = self.game_size.1;
         let mut vm = SceneVm::with_config(VmConfig::from_env(), stream, ctx);
+        // Desktop input is a mouse, but `SG_TOUCH_SLOP=<logical px>` reproduces
+        // a fingertip so tap tolerance can be checked without a device. The
+        // Android/iOS hosts derive this value from the display density.
+        if let Some(slop) = std::env::var("SG_TOUCH_SLOP")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            vm.ctx.input.hit_slop = slop.clamp(0, 400);
+        }
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         vm.ctx
             .set_native_ui_backend(Some(self.desktop_messagebox_bridge.backend()));
