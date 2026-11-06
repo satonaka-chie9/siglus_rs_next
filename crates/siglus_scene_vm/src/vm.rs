@@ -13265,7 +13265,11 @@ impl<'a> SceneVm<'a> {
         }
     }
 
-    fn drain_runtime_save_load_requests(&mut self) -> Result<()> {
+    /// Execute any save/load request queued by a script command.  The normal
+    /// instruction loop drains after each command; hosts that complete a
+    /// deferred syscom action (such as an accepted overwrite warning) call
+    /// this directly so the write lands before the script resumes.
+    pub fn drain_runtime_save_load_requests(&mut self) -> Result<()> {
         // Auto SAVEPOINT must fire before any pending save in the same command
         // batch, so a SAVE issued from the script's first frame after a message
         // block start still has a snapshot to write.
@@ -14967,6 +14971,97 @@ mod command_dispatch_tests {
             vm.ctx.local_save_snapshot.as_ref().unwrap().save_msg,
             "after explicit savepoint"
         );
+    }
+
+    #[test]
+    fn overwrite_warning_suspends_the_save_scene_until_the_slot_is_written() {
+        use crate::runtime::forms::{codes, syscom};
+        use crate::runtime::globals::SyscomPendingProcKind;
+
+        let mut vm = test_vm();
+        let project = std::env::temp_dir().join(format!(
+            "siglus-overwrite-warning-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&project);
+        vm.ctx.project_dir = project.clone();
+
+        // Seed a slot so SYSCOM.SAVE takes the overwrite-confirmation path.
+        vm.build_local_save_snapshot();
+        let snapshot = vm
+            .ctx
+            .local_save_snapshot
+            .as_mut()
+            .expect("snapshot built");
+        snapshot.save_msg = "previous save".into();
+        snapshot.save_full_msg = "previous save".into();
+        let previous = snapshot.clone();
+        vm.perform_runtime_save_request(RuntimeSaveRequest {
+            kind: RuntimeSaveKind::Normal,
+            index: 0,
+        })
+        .expect("seed save");
+
+        // The save scene replaced its summary with the new message before the
+        // slot button was pressed.
+        vm.ctx.local_save_snapshot = Some(previous);
+        let snapshot = vm
+            .ctx
+            .local_save_snapshot
+            .as_mut()
+            .expect("snapshot restored");
+        snapshot.save_msg = "current save".into();
+        snapshot.save_full_msg = "current save".into();
+
+        let form = vm.ctx.ids.form_global_syscom as i32;
+        let mut args = vec![Value::Int(0), Value::Int(1)];
+        vm.exec_command(
+            vec![form, codes::syscom_op::SAVE],
+            0,
+            vm.cfg.fm_int,
+            &mut args,
+        )
+        .expect("SYSCOM.SAVE");
+        assert!(
+            vm.ctx.wait.system_modal_active(),
+            "the script must stop at SYSCOM.SAVE while the overwrite warning is up"
+        );
+        assert!(matches!(
+            vm.ctx.globals.syscom.pending_proc.as_ref().map(|p| p.kind),
+            Some(SyscomPendingProcKind::Save)
+        ));
+
+        // Accept the warning the way the host does, then write immediately.
+        vm.ctx.wait.finish_system_modal_void();
+        let proc = vm
+            .ctx
+            .globals
+            .syscom
+            .pending_proc
+            .take()
+            .expect("pending save proc");
+        syscom::menu_save_slot(&mut vm.ctx, false, proc.save_id.max(0) as usize);
+        vm.drain_runtime_save_load_requests()
+            .expect("finish deferred save");
+
+        let path = vm
+            .runtime_save_file_path(RuntimeSaveKind::Normal, 0)
+            .expect("slot path");
+        let header = crate::original_save::read_header_from_path(&path).expect("header");
+        assert_eq!(header.message, "current save");
+
+        // The first metadata query after resuming must already see the write;
+        // the save scene's refresh reads exactly this.
+        let mut args = vec![Value::Int(0)];
+        vm.exec_command(
+            vec![form, codes::syscom_op::GET_SAVE_MESSAGE],
+            0,
+            vm.cfg.fm_str,
+            &mut args,
+        )
+        .expect("GET_SAVE_MESSAGE");
+        assert_eq!(vm.pop_str().unwrap(), "current save");
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[test]

@@ -4676,17 +4676,23 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let idx = p_i64(params, 0).max(0) as usize;
             let warning = p_bool(params, 1);
             let ok = idx < configured_save_count(ctx, false) && local_save_available(ctx);
-            if ok
-                && !request_confirmed_save_or_load(
+            if ok {
+                if request_confirmed_save_or_load(
                     ctx,
                     SyscomPendingProcKind::Save,
                     idx,
                     warning,
                     true,
-                )
-                && ok
-            {
-                menu_save_slot(ctx, false, idx);
+                ) {
+                    // The host performs the write only after the overwrite
+                    // warning is accepted.  Keep the calling script stopped
+                    // here until then: save scenes rebuild their slot rows
+                    // (thumbnails and header text) immediately after
+                    // SYSCOM.SAVE, and must not read the pre-write state.
+                    ctx.wait.wait_system_modal();
+                } else {
+                    menu_save_slot(ctx, false, idx);
+                }
             }
             ctx.globals.syscom.last_menu_call = SAVE;
             ctx.push(Value::Int(if ok { 1 } else { 0 }));
@@ -4714,17 +4720,20 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let idx = p_i64(params, 0).max(0) as usize;
             let warning = p_bool(params, 1);
             let ok = idx < configured_save_count(ctx, true) && local_save_available(ctx);
-            if ok
-                && !request_confirmed_save_or_load(
+            if ok {
+                if request_confirmed_save_or_load(
                     ctx,
                     SyscomPendingProcKind::QuickSave,
                     idx,
                     warning,
                     true,
-                )
-                && ok
-            {
-                menu_save_slot(ctx, true, idx);
+                ) {
+                    // Same ordering as SAVE: the overwrite warning owns the
+                    // write, so stop the script before its next command.
+                    ctx.wait.wait_system_modal();
+                } else {
+                    menu_save_slot(ctx, true, idx);
+                }
             }
             ctx.globals.syscom.last_menu_call = QUICK_SAVE;
             ctx.push(Value::Int(if ok { 1 } else { 0 }));

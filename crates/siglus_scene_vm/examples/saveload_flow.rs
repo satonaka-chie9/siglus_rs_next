@@ -453,7 +453,12 @@ fn consume_syscom_pending_proc(vm: &mut SceneVm<'static>, flow: &mut HostFlow) -
         }
         SyscomPendingProcKind::Save => {
             syscom::menu_save_slot(&mut vm.ctx, false, proc.save_id.max(0) as usize);
+            // This harness stands in for the host's overwrite warning: the
+            // SAVE command suspended the caller on the system modal, so write
+            // now and release it before the script resumes.
+            vm.drain_runtime_save_load_requests()?;
             syscom::write_global_save(&vm.ctx);
+            vm.ctx.wait.finish_system_modal_void();
             Ok(true)
         }
         SyscomPendingProcKind::Load => {
@@ -462,6 +467,9 @@ fn consume_syscom_pending_proc(vm: &mut SceneVm<'static>, flow: &mut HostFlow) -
         }
         SyscomPendingProcKind::QuickSave => {
             syscom::menu_save_slot(&mut vm.ctx, true, proc.save_id.max(0) as usize);
+            vm.drain_runtime_save_load_requests()?;
+            syscom::write_global_save(&vm.ctx);
+            vm.ctx.wait.finish_system_modal_void();
             Ok(true)
         }
         SyscomPendingProcKind::QuickLoad => {

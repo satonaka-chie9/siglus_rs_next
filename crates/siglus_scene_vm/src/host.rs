@@ -939,6 +939,9 @@ impl SiglusHost {
                         false,
                         proc.save_id.max(0) as usize,
                     );
+                    // The suspended SYSCOM.SAVE caller must observe the new
+                    // file as soon as it resumes.
+                    self.vm.drain_runtime_save_load_requests()?;
                     crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
                 }
                 Ok(true)
@@ -964,6 +967,7 @@ impl SiglusHost {
                         true,
                         proc.save_id.max(0) as usize,
                     );
+                    self.vm.drain_runtime_save_load_requests()?;
                     crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
                 }
                 Ok(true)
@@ -1538,6 +1542,7 @@ impl SiglusHost {
                                         false,
                                         proc.save_id.max(0) as usize,
                                     );
+                                    self.vm.drain_runtime_save_load_requests()?;
                                     crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
                                 }
                                 SyscomPendingProcKind::Load => {
@@ -1553,6 +1558,7 @@ impl SiglusHost {
                                         true,
                                         proc.save_id.max(0) as usize,
                                     );
+                                    self.vm.drain_runtime_save_load_requests()?;
                                     crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
                                 }
                                 SyscomPendingProcKind::QuickLoad => {

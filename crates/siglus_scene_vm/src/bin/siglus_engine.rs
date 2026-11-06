@@ -2292,6 +2292,10 @@ impl App {
                         return Ok(false);
                     };
                     syscom::menu_save_slot(&mut vm.ctx, false, proc.save_id.max(0) as usize);
+                    // Write now, not on the next instruction: the script was
+                    // suspended at SYSCOM.SAVE and its first post-confirmation
+                    // commands rebuild the save rows from the slot header.
+                    vm.drain_runtime_save_load_requests()?;
                     syscom::write_global_save(&vm.ctx);
                 }
                 Ok(true)
@@ -3170,6 +3174,10 @@ impl App {
                                         false,
                                         proc.save_id.max(0) as usize,
                                     );
+                                    // The calling script is suspended at
+                                    // SYSCOM.SAVE; it must see the new file as
+                                    // soon as it resumes, not one command later.
+                                    vm.drain_runtime_save_load_requests()?;
                                     syscom::write_global_save(&vm.ctx);
                                 }
                                 SyscomPendingProcKind::Load => {
@@ -3191,6 +3199,7 @@ impl App {
                                         true,
                                         proc.save_id.max(0) as usize,
                                     );
+                                    vm.drain_runtime_save_load_requests()?;
                                     syscom::write_global_save(&vm.ctx);
                                 }
                                 SyscomPendingProcKind::QuickLoad => {
