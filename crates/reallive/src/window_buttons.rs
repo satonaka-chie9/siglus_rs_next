@@ -243,15 +243,24 @@ pub fn press(machine: &mut crate::machine::Machine, kind: Kind) -> anyhow::Resul
     let sys = &mut machine.sys;
     match kind {
         Kind::Clear => sys.text.hidden_temporarily = true,
-        Kind::MsgBk | Kind::MsgBkLeft => crate::backlog::open(sys),
-        Kind::MsgBkRight => {}
+        Kind::MsgBk => crate::backlog::open(sys),
+        Kind::MsgBkLeft => crate::backlog::previous(sys),
+        Kind::MsgBkRight => crate::backlog::next(sys),
         Kind::KoePlay => {
             let (koe, _) = sys.last_koe;
             if koe >= 0 {
                 crate::modules::sound::koe_play(machine, koe, None);
             }
         }
-        Kind::ReadJump => sys.syscom.skip_mode = !sys.syscom.skip_mode,
+        // While auto mode runs, the skip button pauses it; otherwise it
+        // toggles skipping through text already read.
+        Kind::ReadJump => {
+            if sys.settings.auto_mode {
+                sys.settings.auto_mode = false;
+            } else {
+                sys.syscom.skip_mode = !sys.syscom.skip_mode;
+            }
+        }
         Kind::AutoMode => sys.settings.auto_mode = !sys.settings.auto_mode,
         Kind::Extra(n) => {
             let values = machine.gameexe.ints(&format!("WBCALL.{n:03}"));

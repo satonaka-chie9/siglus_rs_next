@@ -236,6 +236,8 @@ impl System {
         self.ui.requests.clear();
         self.text.reset();
         self.gfx.reset();
+        self.sound.stop_all();
+        self.movie = None;
     }
 
     /// Writes the savepoint state of every subsystem.
@@ -339,5 +341,18 @@ impl System {
     pub fn stop_movie(&mut self) {
         self.movie = None;
         self.sound.movie_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_presentation_stops_the_music() {
+        let mut sys = System::default();
+        sys.sound.bgm_name = "BGM01".into();
+        sys.reset_presentation();
+        assert!(sys.sound.bgm_name.is_empty());
     }
 }

@@ -621,7 +621,28 @@ impl LongOp for TextoutOp {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
         let active = machine.sys.text.active;
         open_window(&mut machine.sys, active);
-        // A click shows the rest of the text at once.
+        // The backlog, when open, takes the input and holds the text; the
+        // time spent browsing is not owed to the text when it resumes.
+        if machine.sys.text.backlog_view.is_some() {
+            crate::backlog::handle_input(&mut machine.sys);
+            self.last = machine.sys.now();
+            return Ok(false);
+        }
+        // A window button works while the text is still appearing, so auto
+        // and skip can be switched off without first completing the page.
+        if let Some(position) = machine
+            .sys
+            .input
+            .events
+            .iter()
+            .position(|e| *e == InputEvent::Press(Button::Left))
+            && let Some(kind) = crate::window_buttons::hit(&mut machine.sys)
+        {
+            machine.sys.input.events.remove(position);
+            crate::window_buttons::press(machine, kind)?;
+            return Ok(false);
+        }
+        // A click elsewhere shows the rest of the text at once.
         if machine.sys.input.take_press(Button::Left) || machine.sys.should_fast_forward() {
             self.instant = true;
         }
