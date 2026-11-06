@@ -453,9 +453,12 @@ pub fn interpret_names(text: &str, name: impl Fn(bool, usize) -> String) -> Stri
     out
 }
 
-/// Opens a window if it is closed (with its opening animation).
+/// Opens a window if it is closed (with its opening animation). A window
+/// still playing its close animation opens again: skip mode can close and
+/// re-use a window within one frame, before the animation finished.
 pub fn open_window(sys: &mut System, index: usize) {
-    if sys.text.states[index].visible {
+    let closing = matches!(sys.text.states[index].animation, Some((_, false)));
+    if sys.text.states[index].visible && !closing {
         return;
     }
     let config = &sys.text.windows[index];
@@ -1397,6 +1400,36 @@ mod tests {
         // The full stop squeezes onto the first line.
         assert_eq!((chars[4].c, chars[4].y), ('。', 0));
         assert_eq!((chars[5].c, chars[5].x, chars[5].y), ('か', 0, 20));
+    }
+
+    #[test]
+    fn opening_a_closing_window_reopens_it() {
+        let exe = crate::gameexe::Gameexe::parse(
+            "#WINDOW.000.OPEN_ANM_MOD=1\n#WINDOW.000.OPEN_ANM_TIME=300\n\
+             #WINDOW.000.CLOSE_ANM_MOD=1\n#WINDOW.000.CLOSE_ANM_TIME=300\n",
+        );
+        let mut sys = System::new(
+            Rc::new(exe),
+            std::path::PathBuf::new(),
+            crate::system::SystemOptions {
+                virtual_clock: true,
+                audio: false,
+                persist: false,
+                save_dir: None,
+                nls: crate::nls::Nls::Sjis,
+                fonts: false,
+            },
+        );
+        open_window(&mut sys, 0);
+        close_window(&mut sys, 0);
+        // Still visible while the close animation runs.
+        assert!(sys.text.states[0].visible);
+        assert_eq!(sys.text.states[0].animation.map(|(_, open)| open), Some(false));
+        // Using the window again (skip mode can do so in the same frame)
+        // cancels the close instead of leaving it to vanish.
+        open_window(&mut sys, 0);
+        assert!(sys.text.states[0].visible);
+        assert_eq!(sys.text.states[0].animation.map(|(_, open)| open), Some(true));
     }
 
     #[test]
