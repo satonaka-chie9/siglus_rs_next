@@ -1,4 +1,13 @@
-# siglus_rs
+# siglus_rs_next
+
+this is siglus_rs fork
+
+We've increased the number of supported titles based on siglus_rs.
+
+We have succeeded in making it sound more native compared to siglus_rs.
+
+We have also enhanced the user experience, including improving operability.
+
 
 <img src="./icon/Icon.png" alt="icon" align="left" width="100" style="margin-right: 10px;" />
 
