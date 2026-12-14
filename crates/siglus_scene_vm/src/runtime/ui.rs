@@ -954,16 +954,20 @@ impl UiRuntime {
         (x, y, width, height)
     }
 
-    /// `C_elm_mwnd::restruct_name_waku()`'s fixed-size rectangle.  Titles such
-    /// as サヤガタリ leave NAME_WINDOW_SIZE at `0, 8` and let the NAME_WAKU_NO
-    /// cut define the plate, which leaves the alignment nothing to centre on
-    /// and pushes the name out of the frame.  Fall back to the loaded plate
-    /// size the same way `derive_window_size()` does for the main window.
+    /// `C_elm_mwnd::restruct_name_waku()` takes the name-frame rectangle from
+    /// the current name only for NAME_EXTEND_TYPE = 1 (variable size).  For the
+    /// fixed size type the NAME_WAKU_NO cuts are drawn at their own size, which
+    /// is what makes titles ship one plate per name length (Summer Pockets SS:
+    /// 276 px for short names up to 580 px for long ones).  Stretching such a
+    /// cut to NAME_WINDOW_SIZE, or left-aligning it inside that rectangle, puts
+    /// the plate off the centred name, so the frame follows the plate art.
+    fn name_frame_uses_window_rect(&self) -> bool {
+        self.mwnd.window.name_extend_type == 1
+    }
+
     fn name_frame_rect(&self) -> (i64, i64, i64, i64) {
         let rect = self.mwnd.window.name_window_rect;
-        if self.mwnd.window.name_extend_type == 1
-            || (self.mwnd.window.name_window_size.0 > 0 && self.mwnd.window.name_window_size.1 > 0)
-        {
+        if self.name_frame_uses_window_rect() {
             return rect;
         }
         let Some((width, height)) = self
@@ -1668,17 +1672,19 @@ impl UiRuntime {
         // rect is name_window_rect and its background comes from that
         // template's WAKU_FILE / FILTER_FILE.
         let ((name_fx, name_fy, name_fw, name_fh), _) = self.name_layout(w, h);
+        let fit_name_textures_to_frame = self.name_frame_uses_window_rect();
+        let name_frame_size = SpriteSizeMode::Explicit {
+            width: name_fw,
+            height: name_fh,
+        };
         if let Some(s) = layers
             .layer_mut(ui_layer)
             .and_then(|l| l.sprite_mut(name_bg_sprite))
         {
-            s.size_mode = if self.mwnd.waku.name_bg_image.is_some() {
-                SpriteSizeMode::Intrinsic
+            s.size_mode = if fit_name_textures_to_frame || self.mwnd.waku.name_bg_image.is_none() {
+                name_frame_size
             } else {
-                SpriteSizeMode::Explicit {
-                    width: name_fw,
-                    height: name_fh,
-                }
+                SpriteSizeMode::Intrinsic
             };
             let (cx, cy) = self.mwnd.waku.name_bg_center;
             apply_anim(s, name_fx - cx, name_fy - cy, 1_000_002);
@@ -1688,13 +1694,12 @@ impl UiRuntime {
             .layer_mut(ui_layer)
             .and_then(|l| l.sprite_mut(name_filter_sprite))
         {
-            s.size_mode = if self.mwnd.waku.name_filter_image.is_some() {
-                SpriteSizeMode::Intrinsic
+            s.size_mode = if fit_name_textures_to_frame
+                || self.mwnd.waku.name_filter_image.is_none()
+            {
+                name_frame_size
             } else {
-                SpriteSizeMode::Explicit {
-                    width: name_fw,
-                    height: name_fh,
-                }
+                SpriteSizeMode::Intrinsic
             };
             let (cx, cy) = self.mwnd.waku.name_filter_center;
             apply_anim(s, name_fx - cx, name_fy - cy, 1_000_003);
@@ -4923,6 +4928,52 @@ mod projection_dirty_tests {
         ui.apply_mwnd_projection(&projection);
         assert!(ui.mwnd.msg.text_dirty);
         assert!(ui.mwnd.name.text_dirty);
+    }
+
+    #[test]
+    fn fixed_size_name_window_aligns_the_plate_by_its_art() {
+        // Summer Pockets Sunnyside Stories MWND.000 declares a 556x54 name
+        // window for a centred name, while its `_mw_name_size` /
+        // `_mw_name_filter` cuts are only 276x54.  The plate must stay 276 px
+        // wide and stay centred on the name, not sit at the rectangle's left
+        // edge with the name hanging off its right side.
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            window_pos: Some((7, 727)),
+            window_size: Some((1906, 353)),
+            name_window_pos: (618, 39),
+            name_window_align: 1,
+            name_window_size: (556, 54),
+            name_window_rect: (-278, 0, 278, 54),
+            name_message_pos: (0, 9),
+            ..Default::default()
+        });
+        ui.set_name("良一".to_string());
+        let image = images.insert_image(crate::assets::RgbaImage {
+            width: 276,
+            height: 54,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![255; 276 * 54 * 4],
+        });
+        ui.mwnd.waku.name_bg_image = Some(image.clone());
+        ui.mwnd.waku.name_filter_image = Some(image);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+
+        let ((frame_x, frame_y, frame_w, frame_h), (name_x, name_y)) = ui.name_layout(1920, 1080);
+        assert_eq!((frame_x, frame_y, frame_w, frame_h), (487, 766, 276, 54));
+        assert_eq!((name_x, name_y), (625, 775));
+        assert_eq!(frame_x + frame_w as i32 / 2, name_x);
+
+        ui.sync_layout(&mut layers, 1920, 1080);
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        for id in [ui.mwnd.waku.name_bg_sprite, ui.mwnd.waku.name_filter_sprite] {
+            let plate = layer.sprite(id.unwrap()).unwrap();
+            assert!(matches!(plate.size_mode, SpriteSizeMode::Intrinsic));
+            assert_eq!((plate.x, plate.y), (487, 766));
+        }
     }
 
     #[test]
